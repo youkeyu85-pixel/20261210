@@ -1,0 +1,2352 @@
+<!DOCTYPE html> <!-- 宣告此文件為 HTML5 格式 -->
+<html lang="zh-Hant"> <!-- 設定網頁語言為繁體中文 -->
+  <head> <!-- 網頁標頭區塊開始 -->
+    <meta charset="utf-8" /> <!-- 設定網頁字元編碼為 UTF-8 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"> <!-- 設定響應式視窗縮放比例 -->
+    <title>3D 水上浮島可愛公仔世界</title> <!-- 設定瀏覽器分頁標題 -->
+    <link rel="stylesheet" type="text/css" href="style.css"> <!-- 引入外部 CSS 樣式表 -->
+    <script src="libraries/p5.min.js"></script> <!-- 引入本地端的 p5.js 核心函式庫 -->
+    <script src="https://unpkg.com/three@0.148.0/build/three.min.js"></script> <!-- 引入 Three.js 0.148.0 3D 渲染引擎 -->
+    <script src="https://cfchen58.synology.me:3443/mp.js"></script> <!-- 匯入全班共用多人連線函式庫 mp.js -->
+  </head> <!-- 網頁標頭區塊結束 -->
+  <body> <!-- 網頁主體內容開始 -->
+    <script src="scene.js"></script> <!-- 引入負責建立 3D 場景、角色、碰撞與多人同步的 scene.js -->
+    <script src="sketch.js"></script> <!-- 引入負責 p5.js 圓弧方框 UI、多人聊天與主迴圈的 sketch.js -->
+  </body> <!-- 網頁主體內容結束 -->
+</html> <!-- HTML 文件結束 -->
+```[cite: 1]
+
+---
+
+### 2. `scene.js`
+
+```javascript
+// 全班共用多人連線伺服器網址（維持指定位址）
+const SERVER_URL = 'https://cfchen58.synology.me:3443'; // 伺服器連線端點常數
+
+// 宣告全域變數以存放 Three.js 核心元件、玩家、集章點、遠端玩家與動態物件陣列
+let scene; // 3D 場景物件
+let threeCamera; // 透視攝影機物件
+let renderer; // WebGL 渲染器物件
+let pedestrians = []; // 存放所有 NPC 走路或騎腳踏車公仔的陣列
+let walkableMeshes = []; // 存放所有可點擊與可行走的平台與橋面網格（供 Raycaster 檢測）
+let walkableBounds = []; // 存放所有可行走矩形區域邊界（防止玩家走入水面）
+let staticObstacles = []; // 存放所有靜態障礙物（樹、長椅、路燈、小房屋）的圓形碰撞半徑
+let stampSpots = []; // 存放 5 個集章點的資料、空心/實心橘色圓圈網格與數學考題陣列
+let activeStamp = null; // 紀錄目前玩家正在作答的集章點物件（null 表示目前無彈出考題）
+let playerObj = null; // 存放玩家角色狀態與 3D 模型的物件
+let remotePlayers = {}; // 存放其他連線同學的 3D 角色與狀態（以 playerId 為鍵值）
+let localPlayerId = null; // 紀錄本機玩家在 mp.js 中的識別 ID
+let targetMarker = null; // 存放滑鼠點擊地面時顯示的目標光圈指示器
+let gameStarted = false; // 標記玩家是否已完成開局設定並按下「開始玩」
+let lastMoveSyncTime = 0; // 紀錄上次呼叫 MP.move 的時間（節流用）
+
+let viewSize = 1.0; // 控制攝影機縮放的視圖倍率（由滾輪調整）
+let cameraYaw = Math.PI / 4; // 攝影機水平旋轉角度（預設從右上方 45 度角俯視）
+let cameraPitch = Math.PI / 4; // 攝影機垂直俯仰角度（預設 45 度往下看）
+const baseDistance = 38; // 攝影機與場景中心的基礎距離
+
+// 初始化 Three.js 3D 場景的主函式
+function initThreeScene() { // 開始定義場景初始化函式
+  scene = new THREE.Scene(); // 建立一個新的 Three.js 場景
+  scene.background = new THREE.Color(0xd9f2ff); // 設定場景背景為清新的淡藍色天空色
+  scene.fog = new THREE.FogExp2(0xd9f2ff, 0.008); // 加入淡藍色指數霧氣增加空間景深感
+
+  const aspect = window.innerWidth / window.innerHeight; // 計算目前瀏覽器視窗的長寬比
+  threeCamera = new THREE.PerspectiveCamera(45, aspect, 0.1, 1000); // 建立透視攝影機（初始視角 45 度）
+  updateCameraPosition(); // 根據初始角度與距離更新攝影機位置
+
+  renderer = new THREE.WebGLRenderer({ antialias: true }); // 建立開啟反鋸齒的 WebGL 渲染器
+  renderer.setSize(window.innerWidth, window.innerHeight); // 設定渲染器畫布大小為全螢幕視窗尺寸
+  renderer.setPixelRatio(window.devicePixelRatio); // 設定像素比以支援高解析度螢幕
+  renderer.shadowMap.enabled = true; // 啟用渲染器的陰影貼圖功能
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap; // 設定陰影類型為柔和陰影（PCFSoftShadowMap）
+
+  // 將 Three.js 的 WebGL 畫布固定在最底層 (z-index: 1)，讓 p5.js 的透明 UI 畫布能疊加在上方
+  renderer.domElement.style.position = 'fixed'; // 設定為固定定位
+  renderer.domElement.style.top = '0px'; // 對齊頂部
+  renderer.domElement.style.left = '0px'; // 對齊左側
+  renderer.domElement.style.zIndex = '1'; // 層級設為 1（底層）
+  document.body.appendChild(renderer.domElement); // 將 Three.js 畫布加入到網頁 body 中
+
+  setupLights(); // 呼叫函式設定場景光源與陰影參數
+  createWater(); // 呼叫函式建立淡藍色水面
+  createPlatformsAndBridges(); // 呼叫函式建立 3 塊方形平台與黃色欄杆橋樑
+  populateProps(); // 呼叫函式在平台上擺放多邊形樹、長椅、路燈與可愛小屋（並註冊碰撞半徑）
+  createStampSpots(); // 呼叫函式在地圖上放置 5 個橘色集章點與數學選擇題
+  createMovers(); // 呼叫函式建立多位不同造型的走路與騎腳踏車 NPC 公仔
+  createTargetMarker(); // 建立點擊地面時的目標位置指示光圈
+} // 結束場景初始化函式
+
+// 將十六進位色碼（如 '#ff6b6b'）安全轉為 Three.js 數值色碼（如 0xff6b6b）
+function parseHexColor(colorVal, fallback = 0xef4444) { // 開始定義色碼轉換輔助函式
+  if (typeof colorVal === 'number') return colorVal; // 若已是數字色碼則直接回傳
+  if (typeof colorVal === 'string') { // 若為字串色碼
+    const cleaned = colorVal.replace('#', '').trim(); // 移除井字號與空白
+    const parsed = parseInt(cleaned, 16); // 解析十六進位數值
+    if (!Number.isNaN(parsed)) return parsed; // 成功解析則回傳
+  } // 結束字串解析
+  return fallback; // 無法解析時回傳預設色碼
+} // 結束色碼轉換輔助函式
+
+// 同步其他連線玩家的列表（由 sketch.js 監聽 MP.on('players') 後呼叫）
+function syncRemotePlayers(playersData, selfId = null) { // 開始定義遠端玩家同步函式
+  if (selfId) { // 若有提供本機 ID
+    localPlayerId = selfId; // 更新本機玩家 ID
+  } // 結束本機 ID 設定
+
+  if (!scene || !playersData) return; // 確認場景與玩家資料皆存在
+
+  // 將物件或陣列統一轉為可走訪的清單
+  const list = Array.isArray(playersData) // 判斷是否為陣列
+    ? playersData // 直接使用陣列
+    : Object.entries(playersData).map(([id, info]) => ({ id, ...(info || {}) })); // 將 Map/物件轉為含 id 的陣列
+
+  const activeIds = new Set(); // 紀錄目前仍在線上的遠端玩家 ID
+
+  list.forEach((p) => { // 逐一處理每位連線玩家
+    if (!p || !p.id) return; // 忽略無效資料
+    if (localPlayerId && String(p.id) === String(localPlayerId)) return; // 跳過本機玩家自己
+    if (playerObj && p.nickname && p.nickname === playerObj.config.nickname && p.isSelf) return; // 跳過明確標記為自己的資料
+
+    const pid = String(p.id); // 正規化玩家 ID 字串
+    activeIds.add(pid); // 加入在線集合
+
+    const profile = p.profile || p.config || p; // 讀取外觀設定
+    const px = typeof p.x === 'number' ? p.x : (p.pos && typeof p.pos.x === 'number' ? p.pos.x : -10.5); // 取得 X 座標
+    const pz = typeof p.z === 'number' ? p.z : (p.pos && typeof p.pos.z === 'number' ? p.pos.z : -7.5); // 取得 Z 座標
+    const rotY = typeof p.rotY === 'number' ? p.rotY : 0; // 取得朝向角度
+    const nickname = profile.nickname || p.nickname || `同學 ${pid.slice(-4)}`; // 取得暱稱
+    const shirtColor = parseHexColor(profile.shirtColor, 0x38bdf8); // 取得上衣顏色
+    const hairColor = parseHexColor(profile.hairColor, 0x3b2f2f); // 取得頭髮顏色
+    const hasHat = Boolean(profile.hasHat); // 取得帽子狀態
+    const hasBackpack = Boolean(profile.hasBackpack); // 取得背包狀態
+    const hasPet = Boolean(profile.hasPet); // 取得寵物狀態
+
+    let rp = remotePlayers[pid]; // 查詢是否已建立過此遠端玩家模型
+    const styleSignature = `${nickname}|${shirtColor}|${hairColor}|${hasHat}|${hasBackpack}|${hasPet}`; // 組合外觀簽名
+
+    if (!rp || rp.styleSignature !== styleSignature) { // 若尚未建立或外觀已變更
+      if (rp && rp.mesh) { // 若舊模型存在
+        scene.remove(rp.mesh); // 先從場景移除舊模型
+      } // 結束舊模型清理
+
+      const mesh = createChibiCharacter({ // 建立遠端玩家 3D 可愛公仔
+        nickname: nickname, // 顯示同學暱稱
+        shirtColor: shirtColor, // 上衣顏色
+        pantsColor: 0x334155, // 褲子顏色
+        hairColor: hairColor, // 頭髮顏色
+        hasHat: hasHat, // 帽子
+        hatColor: 0xfacc15, // 帽色
+        hasBackpack: hasBackpack, // 背包
+        backpackColor: 0x0ea5e9, // 背包色
+        hasPet: hasPet, // 寵物
+        petColor: 0xf59e0b, // 寵物色
+        hasBike: false // 步行模式
+      }); // 結束模型建立
+      mesh.position.set(px, 0, pz); // 設定初始座標
+      mesh.rotation.y = rotY; // 設定初始朝向
+
+      rp = { // 建立遠端玩家追蹤物件
+        id: pid, // ID
+        nickname: nickname, // 暱稱
+        mesh: mesh, // 3D 模型
+        currentPos: new THREE.Vector3(px, 0, pz), // 目前顯示座標
+        targetPos: new THREE.Vector3(px, 0, pz), // 目標同步座標
+        targetRotY: rotY, // 目標朝向
+        solvedCount: typeof p.solvedCount === 'number' ? p.solvedCount : 0, // 集章進度
+        styleSignature: styleSignature, // 外觀簽名
+        walkPhase: 0 // 走路動畫相位
+      }; // 結束追蹤物件建立
+      remotePlayers[pid] = rp; // 存入遠端玩家字典
+    } else { // 若已存在則更新目標座標與進度
+      rp.targetPos.set(px, 0, pz); // 更新目標位置
+      rp.targetRotY = rotY; // 更新目標朝向
+      if (typeof p.solvedCount === 'number') { // 若有同步集章數
+        rp.solvedCount = p.solvedCount; // 更新集章數
+      } // 結束集章數更新
+    } // 結束模型建立或更新分支
+  }); // 結束玩家清單迴圈
+
+  // 移除已離線玩家的 3D 模型
+  Object.keys(remotePlayers).forEach((pid) => { // 走訪現有遠端玩家
+    if (!activeIds.has(pid)) { // 若不在最新線上清單中
+      if (remotePlayers[pid] && remotePlayers[pid].mesh) { // 確認模型存在
+        scene.remove(remotePlayers[pid].mesh); // 從場景移除
+      } // 結束模型移除
+      delete remotePlayers[pid]; // 從字典刪除紀錄
+    } // 結束離線判斷
+  }); // 結束離線清理迴圈
+} // 結束遠端玩家同步函式
+
+// 更新單一遠端玩家的平滑移動與四肢走路動畫
+function updateRemotePlayerMovement(rp, dt) { // 開始定義遠端玩家動畫函式
+  if (!rp || !rp.mesh) return; // 安全防呆
+
+  const diff = new THREE.Vector3().subVectors(rp.targetPos, rp.currentPos); // 計算目前位置與目標位置差值
+  diff.y = 0; // 水平面移動
+  const dist = diff.length(); // 計算剩餘距離
+
+  const { leftShoulder, rightShoulder, leftHip, rightHip, bodyRig, petMesh } = rp.mesh.userData; // 取得關節參考
+
+  if (dist > 0.04) { // 若仍在移動中
+    const step = Math.min(dist, 6.0 * dt); // 平滑追趕步長
+    const dir = diff.clone().normalize(); // 移動方向
+    rp.currentPos.addScaledVector(dir, step); // 更新當前座標
+    rp.mesh.position.copy(rp.currentPos); // 同步 3D 位置
+
+    const lookPt = new THREE.Vector3(rp.currentPos.x + dir.x, 0, rp.currentPos.z + dir.z); // 計算面向點
+    rp.mesh.lookAt(lookPt); // 轉向移動方向
+
+    rp.walkPhase += dt * 11; // 推進走路相位
+    const swingAngle = Math.sin(rp.walkPhase) * 0.7; // 四肢擺動角
+    leftHip.rotation.x = swingAngle; // 左腳
+    rightHip.rotation.x = -swingAngle; // 右腳
+    leftShoulder.rotation.x = -swingAngle; // 左手
+    rightShoulder.rotation.x = swingAngle; // 右手
+    bodyRig.position.y = Math.abs(Math.sin(rp.walkPhase)) * 0.06; // 身體起伏
+    if (petMesh) petMesh.position.y = Math.abs(Math.sin(rp.walkPhase * 1.2)) * 0.07; // 寵物起伏
+  } else { // 已抵達目標點則平滑回正站姿
+    rp.currentPos.x = rp.targetPos.x; // 對齊 X
+    rp.currentPos.z = rp.targetPos.z; // 對齊 Z
+    rp.mesh.position.copy(rp.currentPos); // 更新座標
+    rp.mesh.rotation.y = rp.targetRotY; // 套用最新朝向
+    leftHip.rotation.x *= 0.82; // 左腳回正
+    rightHip.rotation.x *= 0.82; // 右腳回正
+    leftShoulder.rotation.x *= 0.82; // 左手回正
+    rightShoulder.rotation.x *= 0.82; // 右手回正
+    bodyRig.position.y *= 0.82; // 身體回正
+    if (petMesh) petMesh.position.y *= 0.82; // 寵物回正
+  } // 結束移動與回正判斷
+} // 結束遠端玩家動畫函式
+
+// 透過 mp.js 的 MP.move 上報本機玩家位置與朝向
+function broadcastPlayerMove(force = false) { // 開始定義位置廣播函式
+  if (!playerObj || typeof MP === 'undefined' || typeof MP.move !== 'function') return; // 確認 MP.move 可用
+  const nowSec = performance.now() / 1000; // 取得目前秒數
+  if (!force && nowSec - lastMoveSyncTime < 0.08) return; // 每 80ms 最多上報一次避免洗頻
+  lastMoveSyncTime = nowSec; // 更新上次上報時間
+
+  MP.move({ // 呼叫 mp.js 的 MP.move 同步座標與狀態
+    x: Number(playerObj.pos.x.toFixed(2)), // X 座標
+    z: Number(playerObj.pos.z.toFixed(2)), // Z 座標
+    rotY: Number(playerObj.mesh.rotation.y.toFixed(2)), // 朝向角度
+    isMoving: playerObj.isMoving, // 是否移動中
+    profile: playerObj.config // 角色外觀設定
+  }); // 結束 MP.move 呼叫
+} // 結束位置廣播函式
+
+// 設定環境光與產生柔和陰影的平行光
+function setupLights() { // 開始定義光源設定函式
+  const ambientLight = new THREE.AmbientLight(0xffffff, 0.65); // 建立白色環境光，提供基礎柔和照明
+  scene.add(ambientLight); // 將環境光加入場景中
+
+  const dirLight = new THREE.DirectionalLight(0xfff8e7, 0.85); // 建立微暖白色的平行光模擬陽光
+  dirLight.position.set(25, 45, 25); // 設定平行光的位置在右上方高處
+  dirLight.castShadow = true; // 允許此平行光投射陰影
+  dirLight.shadow.mapSize.width = 2048; // 設定陰影貼圖寬度解析度為 2048
+  dirLight.shadow.mapSize.height = 2048; // 設定陰影貼圖高度解析度為 2048
+  dirLight.shadow.camera.near = 5; // 設定陰影攝影機的最近計算距離
+  dirLight.shadow.camera.far = 120; // 設定陰影攝影機的最遠計算距離
+  const d = 32; // 定義陰影正交攝影機的涵蓋範圍半徑
+  dirLight.shadow.camera.left = -d; // 設定陰影範圍左邊界
+  dirLight.shadow.camera.right = d; // 設定陰影範圍右邊界
+  dirLight.shadow.camera.top = d; // 設定陰影範圍上邊界
+  dirLight.shadow.camera.bottom = -d; // 設定陰影範圍下邊界
+  dirLight.shadow.bias = -0.0005; // 設定微小的陰影偏移量以避免產生陰影痤瘡波紋
+  scene.add(dirLight); // 將平行光加入場景中
+} // 結束光源設定函式
+
+// 動態產生黃黑斜條紋畫布紋理（用於平台側面）
+function createHazardStripeTexture() { // 開始定義黃黑斜條紋紋理函式
+  const stripeCanvas = document.createElement('canvas'); // 建立一個離屏 HTML5 canvas 元素
+  stripeCanvas.width = 256; // 設定紋理畫布寬度為 256 像素
+  stripeCanvas.height = 256; // 設定紋理畫布高度為 256 像素
+  const ctx = stripeCanvas.getContext('2d'); // 取得 2D 繪圖上下文
+
+  ctx.fillStyle = '#facc15'; // 設定背景填充顏色為亮黃色
+  ctx.fillRect(0, 0, 256, 256); // 將整張畫布填滿亮黃色
+
+  ctx.fillStyle = '#1f2937'; // 設定斜條紋顏色為深炭黑色
+  const stripeWidth = 32; // 設定每條斜線的寬度為 32 像素
+  for (let i = -256; i < 512; i += stripeWidth * 2) { // 使用迴圈繪製等距排列的斜向條紋
+    ctx.beginPath(); // 開始新的繪圖路徑
+    ctx.moveTo(i, 0); // 移動畫筆到頂部起點
+    ctx.lineTo(i + stripeWidth, 0); // 畫線到頂部終點
+    ctx.lineTo(i + stripeWidth - 256, 256); // 斜向畫線到底部右點
+    ctx.lineTo(i - 256, 256); // 畫線到底部左點
+    ctx.closePath(); // 封閉四邊形路徑
+    ctx.fill(); // 填滿深炭黑色形成斜條紋
+  } // 結束斜條紋繪製迴圈
+
+  const texture = new THREE.CanvasTexture(stripeCanvas); // 將畫布轉換為 Three.js 紋理物件
+  texture.wrapS = THREE.RepeatWrapping; // 設定水平方向紋理重複平鋪
+  texture.wrapT = THREE.RepeatWrapping; // 設定垂直方向紋理重複平鋪
+  texture.repeat.set(6, 1); // 設定水平重複 6 次、垂直 1 次
+  return texture; // 回傳製作完成的黃黑斜條紋紋理
+} // 結束黃黑斜條紋紋理函式
+
+// 建立淡藍色水面
+function createWater() { // 開始定義水面建立函式
+  const waterGeo = new THREE.PlaneGeometry(300, 300); // 建立 300x300 的大型平面幾何體作為水面
+  const waterMat = new THREE.MeshStandardMaterial({ // 建立標準物理材質
+    color: 0x7dd3fc, // 設定水面顏色為清澈的淡藍色
+    roughness: 0.25, // 設定較低的粗糙度讓水面帶有微弱反光質感
+    metalness: 0.1 // 設定輕微金屬感增加水波光澤
+  }); // 結束水面材質設定
+  const water = new THREE.Mesh(waterGeo, waterMat); // 結合幾何體與材質建立水面網格物件
+  water.rotation.x = -Math.PI / 2; // 將平面旋轉 -90 度使其水平放置
+  water.position.y = -0.8; // 將水面高度設在平台底部稍低處
+  water.receiveShadow = true; // 允許水面接收來自平台與橋樑的柔和陰影
+  scene.add(water); // 將水面加入場景中
+} // 結束水面建立函式
+
+// 建立 3 塊方形平台與連接平台之間的黃色欄杆橋樑，並記錄可行走區域
+function createPlatformsAndBridges() { // 開始定義平台與橋樑建立函式
+  const stripeTex = createHazardStripeTexture(); // 呼叫函式取得黃黑斜條紋紋理
+  const sideMat = new THREE.MeshStandardMaterial({ map: stripeTex, roughness: 0.6 }); // 建立平台四個側面的黃黑斜條紋材質
+  const topMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.8 }); // 建立平台頂面的淺灰白色地面材質
+  const bottomMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.9 }); // 建立平台底面的深灰色材質
+
+  const platformMaterials = [sideMat, sideMat, topMat, bottomMat, sideMat, sideMat]; // 組合 6 個面的材質陣列
+
+  const platformConfigs = [ // 開始定義 3 塊平台設定陣列
+    { x: -11, z: -8, size: 12, name: '左後島（1號平台）' }, // 平台 1
+    { x: 11, z: -8, size: 12, name: '右後島（2號平台）' }, // 平台 2
+    { x: 11, z: 12, size: 12, name: '右前島（3號平台）' } // 平台 3
+  ]; // 結束平台設定陣列
+
+  const margin = 0.45; // 平台邊緣安全內縮距離
+  platformConfigs.forEach((cfg) => { // 逐一走訪每個平台設定
+    const geo = new THREE.BoxGeometry(cfg.size, 1.6, cfg.size); // 建立方形平台幾何體
+    const mesh = new THREE.Mesh(geo, platformMaterials); // 套用多面材質建立平台網格
+    mesh.position.set(cfg.x, -0.8, cfg.z); // 設定平台中心位置（頂面剛好位於 y = 0）
+    mesh.castShadow = true; // 允許平台投射陰影到水面上
+    mesh.receiveShadow = true; // 允許平台接收樹、路燈與角色的陰影
+    scene.add(mesh); // 將平台加入場景中
+    walkableMeshes.push(mesh); // 將平台加入可點擊射線檢測清單
+
+    const half = cfg.size / 2 - margin; // 計算扣除邊緣安全距離後的半寬
+    walkableBounds.push({ // 加入可行走區域陣列
+      minX: cfg.x - half, // 最小 X 邊界
+      maxX: cfg.x + half, // 最大 X 邊界
+      minZ: cfg.z - half, // 最小 Z 邊界
+      maxZ: cfg.z + half, // 最大 Z 邊界
+      areaName: cfg.name // 區域名稱
+    }); // 結束矩形邊界註冊
+  }); // 結束平台迴圈
+
+  createBridge(-5, -8, 5, -8, 10, 3.2, true, '東西向黃欄杆橋'); // 第一座橋樑
+  createBridge(11, -2, 11, 6, 8, 3.2, false, '南北向黃欄杆橋'); // 第二座橋樑
+} // 結束平台與橋樑建立函式
+
+// 建立單座帶有黃色欄杆的橋樑輔助函式，並註冊橋面可行走範圍
+function createBridge(x1, z1, x2, z2, length, width, isHorizontalX, areaName) { // 開始定義建橋函式
+  const bridgeGroup = new THREE.Group(); // 建立橋樑群組
+  const cx = (x1 + x2) / 2; // 計算橋樑中心 X 座標
+  const cz = (z1 + z2) / 2; // 計算橋樑中心 Z 座標
+
+  const deckGeo = isHorizontalX // 判斷橋樑方向以決定橋面長寬
+    ? new THREE.BoxGeometry(length + 0.4, 0.3, width) // 若沿 X 軸則長度在 X 軸
+    : new THREE.BoxGeometry(width, 0.3, length + 0.4); // 若沿 Z 軸則長度在 Z 軸
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.7 }); // 建立淺灰藍色橋面材質
+  const deck = new THREE.Mesh(deckGeo, deckMat); // 建立橋面網格
+  deck.position.set(cx, 0.05, cz); // 將橋面稍微高於平台頂面
+  deck.castShadow = true; // 允許橋面投射陰影
+  deck.receiveShadow = true; // 允許橋面接收陰影
+  bridgeGroup.add(deck); // 將橋面加入橋樑群組
+  walkableMeshes.push(deck); // 將橋面加入可點擊射線檢測清單
+
+  const railPadding = 0.45; // 橋兩側欄杆內縮安全距離
+  if (isHorizontalX) { // 若為水平 X 軸方向橋樑
+    walkableBounds.push({ // 加入橋面可行走矩形
+      minX: cx - (length / 2 + 0.6), // X 起點
+      maxX: cx + (length / 2 + 0.6), // X 終點
+      minZ: cz - (width / 2 - railPadding), // 橋面左側欄杆內緣
+      maxZ: cz + (width / 2 - railPadding), // 橋面右側欄杆內緣
+      areaName: areaName // 區域名稱
+    }); // 結束水平橋面邊界註冊
+  } else { // 若為垂直 Z 軸方向橋樑
+    walkableBounds.push({ // 加入橋面可行走矩形
+      minX: cx - (width / 2 - railPadding), // 橋面左側欄杆內緣
+      maxX: cx + (width / 2 - railPadding), // 橋面右側欄杆內緣
+      minZ: cz - (length / 2 + 0.6), // Z 起點
+      maxZ: cz + (length / 2 + 0.6), // Z 終點
+      areaName: areaName // 區域名稱
+    }); // 結束垂直橋面邊界註冊
+  } // 結束橋面邊界方向判斷
+
+  const railMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4 }); // 建立亮黃色欄杆材質
+  const postCount = 5; // 設定每側欄杆的垂直柱子數量
+
+  for (let side of [-1, 1]) { // 迴圈處理橋樑的左右兩側
+    const offset = side * (width / 2 - 0.15); // 計算欄杆距離橋樑中心線的側向偏移量
+
+    const railGeo = isHorizontalX // 判斷方向建立扶手長條方塊
+      ? new THREE.BoxGeometry(length, 0.12, 0.12) // X 軸向橫桿
+      : new THREE.BoxGeometry(0.12, 0.12, length); // Z 軸向橫桿
+    const topRail = new THREE.Mesh(railGeo, railMat); // 建立頂部黃色扶手網格
+    topRail.position.set(isHorizontalX ? cx : cx + offset, 1.05, isHorizontalX ? cz + offset : cz); // 設定頂部扶手位置
+    topRail.castShadow = true; // 允許扶手投射陰影
+    bridgeGroup.add(topRail); // 將頂部扶手加入群組
+
+    const midRail = new THREE.Mesh(railGeo, railMat); // 建立中層扶手
+    midRail.position.set(isHorizontalX ? cx : cx + offset, 0.55, isHorizontalX ? cz + offset : cz); // 設定中層扶手位置
+    midRail.castShadow = true; // 允許中層扶手投射陰影
+    bridgeGroup.add(midRail); // 將中層扶手加入群組
+
+    for (let i = 0; i < postCount; i++) { // 迴圈建立每根垂直支柱
+      const t = (i / (postCount - 1)) - 0.5; // 計算標準化位置比例
+      const posAlong = t * (length - 0.4); // 計算沿著橋樑方向的偏移座標
+      const postGeo = new THREE.CylinderGeometry(0.06, 0.06, 1.05, 8); // 建立八角圓柱形欄杆支柱
+      const post = new THREE.Mesh(postGeo, railMat); // 建立支柱網格
+      post.position.set(isHorizontalX ? cx + posAlong : cx + offset, 0.55, isHorizontalX ? cz + offset : cz + posAlong); // 設定支柱位置
+      post.castShadow = true; // 允許支柱投射陰影
+      bridgeGroup.add(post); // 將支柱加入群組
+    } // 結束垂直支柱迴圈
+  } // 結束左右兩側欄杆迴圈
+
+  scene.add(bridgeGroup); // 將整座橋樑群組加入場景中
+} // 結束建橋函式
+
+// 建立多邊形的樹，並將樹幹加入靜態碰撞障礙物陣列
+function createPolygonTree(x, z, isPurple = false, scale = 1.0) { // 開始定義多邊形樹建立函式
+  const treeGroup = new THREE.Group(); // 建立樹木群組
+
+  const trunkGeo = new THREE.CylinderGeometry(0.18 * scale, 0.28 * scale, 1.6 * scale, 7); // 建立低多邊形圓柱樹幹
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9 }); // 建立深咖啡色樹皮材質
+  const trunk = new THREE.Mesh(trunkGeo, trunkMat); // 建立樹幹網格
+  trunk.position.y = 0.8 * scale; // 將樹幹底部對齊地面 y = 0
+  trunk.castShadow = true; // 允許樹幹投射陰影
+  trunk.receiveShadow = true; // 允許樹幹接收陰影
+  treeGroup.add(trunk); // 將樹幹加入樹木群組
+
+  const colors = isPurple // 判斷是否為紫色樹
+    ? [0x9333ea, 0xa855f7, 0xc084fc] // 三種深淺不同的紫色系
+    : [0x15803d, 0x22c55e, 0x4ade80]; // 三種深淺不同的綠色系
+
+  const foliageSpecs = [ // 開始定義三顆多面體球設定
+    { radius: 1.05 * scale, y: 2.0 * scale, ox: 0, oz: 0, color: colors[0] }, // 第一顆：最大主樹冠球
+    { radius: 0.82 * scale, y: 2.75 * scale, ox: 0.25 * scale, oz: 0.2 * scale, color: colors[1] }, // 第二顆：中型樹冠球
+    { radius: 0.62 * scale, y: 3.35 * scale, ox: -0.2 * scale, oz: -0.15 * scale, color: colors[2] } // 第三顆：最小頂部樹冠球
+  ]; // 結束三顆多面體球設定
+
+  foliageSpecs.forEach((spec) => { // 逐一建立三顆多面體球
+    const icoGeo = new THREE.IcosahedronGeometry(spec.radius, 0); // 建立細分等級 0 的二十面體幾何體
+    const icoMat = new THREE.MeshStandardMaterial({ color: spec.color, roughness: 0.75, flatShading: true }); // 建立平面著色材質
+    const crown = new THREE.Mesh(icoGeo, icoMat); // 建立多面體球網格
+    crown.position.set(spec.ox, spec.y, spec.oz); // 設定多面體球相對位置
+    crown.rotation.set(Math.random() * 2, Math.random() * 2, 0); // 隨機旋轉角度
+    crown.castShadow = true; // 允許樹冠投射陰影
+    crown.receiveShadow = true; // 允許樹冠接收陰影
+    treeGroup.add(crown); // 將多面體球加入樹木群組
+  }); // 結束樹冠迴圈
+
+  treeGroup.position.set(x, 0, z); // 設定整棵樹在平台上的世界座標
+  scene.add(treeGroup); // 將樹木群組加入場景中
+
+  staticObstacles.push({ x: x, z: z, radius: 0.45 * scale }); // 註冊樹木圓形碰撞半徑
+} // 結束多邊形樹建立函式
+
+// 使用方塊與圓柱拼出公園長椅，並加入碰撞障礙物
+function createBench(x, z, rotationY = 0) { // 開始定義長椅建立函式
+  const benchGroup = new THREE.Group(); // 建立長椅群組
+  const woodMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.6 }); // 建立暖木頭色材質
+  const legMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 }); // 建立深鐵灰色椅腳材質
+
+  const seatGeo = new THREE.BoxGeometry(1.8, 0.12, 0.65); // 建立長條方塊作為椅面
+  const seat = new THREE.Mesh(seatGeo, woodMat); // 建立椅面網格
+  seat.position.set(0, 0.45, 0); // 設定椅面高度
+  seat.castShadow = true; // 允許椅面投射陰影
+  seat.receiveShadow = true; // 允許椅面接收陰影
+  benchGroup.add(seat); // 將椅面加入長椅群組
+
+  const backGeo = new THREE.BoxGeometry(1.8, 0.5, 0.1); // 建立長條薄方塊作為椅背
+  const back = new THREE.Mesh(backGeo, woodMat); // 建立椅背網格
+  back.position.set(0, 0.78, -0.28); // 設定椅背位置
+  back.rotation.x = -0.15; // 椅背微傾
+  back.castShadow = true; // 允許椅背投射陰影
+  benchGroup.add(back); // 將椅背加入長椅群組
+
+  const legGeo = new THREE.CylinderGeometry(0.05, 0.05, 0.45, 8); // 建立圓柱形椅腳
+  const legPositions = [[-0.75, 0.225, 0.22], [0.75, 0.225, 0.22], [-0.75, 0.225, -0.22], [0.75, 0.225, -0.22]]; // 四隻腳座標
+  legPositions.forEach((pos) => { // 迴圈建立四根椅腳
+    const leg = new THREE.Mesh(legGeo, legMat); // 建立椅腳網格
+    leg.position.set(pos[0], pos[1], pos[2]); // 設定椅腳位置
+    leg.castShadow = true; // 允許椅腳投射陰影
+    benchGroup.add(leg); // 將椅腳加入長椅群組
+  }); // 結束椅腳迴圈
+
+  benchGroup.position.set(x, 0, z); // 設定長椅座標
+  benchGroup.rotation.y = rotationY; // 設定長椅朝向
+  scene.add(benchGroup); // 將長椅加入場景中
+
+  staticObstacles.push({ x: x, z: z, radius: 0.85 }); // 註冊長椅碰撞半徑
+} // 結束長椅建立函式
+
+// 使用圓柱、方塊與球體拼出路燈，並加入碰撞障礙物
+function createStreetLamp(x, z) { // 開始定義路燈建立函式
+  const lampGroup = new THREE.Group(); // 建立路燈群組
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.5 }); // 建立深鐵灰金屬燈柱材質
+
+  const baseGeo = new THREE.CylinderGeometry(0.22, 0.28, 0.25, 8); // 建立八角圓柱底座
+  const base = new THREE.Mesh(baseGeo, poleMat); // 建立底座網格
+  base.position.y = 0.125; // 設定底座高度
+  base.castShadow = true; // 允許底座投射陰影
+  lampGroup.add(base); // 將底座加入路燈群組
+
+  const poleGeo = new THREE.CylinderGeometry(0.07, 0.1, 3.2, 8); // 建立垂直圓柱燈桿
+  const pole = new THREE.Mesh(poleGeo, poleMat); // 建立燈桿網格
+  pole.position.y = 1.6; // 設定燈桿中心高度
+  pole.castShadow = true; // 允許燈桿投射陰影
+  lampGroup.add(pole); // 將燈桿加入路燈群組
+
+  const armGeo = new THREE.BoxGeometry(0.7, 0.08, 0.08); // 建立小方塊橫向懸臂
+  const arm = new THREE.Mesh(armGeo, poleMat); // 建立懸臂網格
+  arm.position.set(0.28, 3.15, 0); // 設定懸臂位置
+  arm.castShadow = true; // 允許懸臂投射陰影
+  lampGroup.add(arm); // 將懸臂加入路燈群組
+
+  const bulbGeo = new THREE.SphereGeometry(0.24, 12, 12); // 建立球體燈罩
+  const bulbMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfde047, emissiveIntensity: 0.8, roughness: 0.2 }); // 建立發光材質
+  const bulb = new THREE.Mesh(bulbGeo, bulbMat); // 建立球體燈泡網格
+  bulb.position.set(0.55, 2.98, 0); // 設定燈泡位置
+  lampGroup.add(bulb); // 將燈泡加入路燈群組
+
+  lampGroup.position.set(x, 0, z); // 設定路燈座標
+  scene.add(lampGroup); // 將路燈加入場景中
+
+  staticObstacles.push({ x: x, z: z, radius: 0.35 }); // 註冊路燈底座碰撞半徑
+} // 結束路燈建立函式
+
+// 建立可愛低多邊形小房屋（方塊屋身 + 四角錐斜屋頂），並加入碰撞障礙物
+function createHouse(x, z, wallColor = 0xfef3c7, roofColor = 0xef4444, rotationY = 0) { // 開始定義小房屋建立函式
+  const houseGroup = new THREE.Group(); // 建立房屋群組
+  const wallMat = new THREE.MeshStandardMaterial({ color: wallColor, roughness: 0.7 }); // 建立牆壁材質
+  const roofMat = new THREE.MeshStandardMaterial({ color: roofColor, roughness: 0.6, flatShading: true }); // 建立斜屋頂材質
+  const doorMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.8 }); // 建立木門材質
+  const winMat = new THREE.MeshStandardMaterial({ color: 0xbae6fd, emissive: 0x38bdf8, emissiveIntensity: 0.3 }); // 建立微發光窗戶材質
+
+  const bodyGeo = new THREE.BoxGeometry(2.4, 1.8, 2.2); // 建立方塊屋身主體
+  const body = new THREE.Mesh(bodyGeo, wallMat); // 建立屋身網格
+  body.position.y = 0.9; // 將屋身底部對齊地面
+  body.castShadow = true; // 允許屋身投射陰影
+  body.receiveShadow = true; // 允許屋身接收陰影
+  houseGroup.add(body); // 將屋身加入房屋群組
+
+  const roofGeo = new THREE.ConeGeometry(2.05, 1.2, 4); // 建立四角錐屋頂
+  const roof = new THREE.Mesh(roofGeo, roofMat); // 建立屋頂網格
+  roof.position.y = 2.4; // 放置在屋身正上方
+  roof.rotation.y = Math.PI / 4; // 旋轉 45 度對齊方形屋身
+  roof.castShadow = true; // 允許屋頂投射陰影
+  houseGroup.add(roof); // 將屋頂加入房屋群組
+
+  const doorGeo = new THREE.BoxGeometry(0.55, 0.95, 0.1); // 建立門板幾何體
+  const door = new THREE.Mesh(doorGeo, doorMat); // 建立門板網格
+  door.position.set(0, 0.475, 1.11); // 貼在房屋正面牆壁上
+  houseGroup.add(door); // 將木門加入房屋群組
+
+  const winGeo = new THREE.BoxGeometry(0.42, 0.42, 0.1); // 建立窗戶幾何體
+  const leftWin = new THREE.Mesh(winGeo, winMat); // 建立左窗
+  leftWin.position.set(-0.68, 1.05, 1.11); // 設定左窗位置
+  houseGroup.add(leftWin); // 加入左窗
+  const rightWin = new THREE.Mesh(winGeo, winMat); // 建立右窗
+  rightWin.position.set(0.68, 1.05, 1.11); // 設定右窗位置
+  houseGroup.add(rightWin); // 加入右窗
+
+  houseGroup.position.set(x, 0, z); // 設定小房屋座標
+  houseGroup.rotation.y = rotationY; // 設定房屋朝向角度
+  scene.add(houseGroup); // 將小房屋加入場景中
+
+  staticObstacles.push({ x: x, z: z, radius: 1.55 }); // 註冊房屋碰撞半徑
+} // 結束小房屋建立函式
+
+// 在 3 塊方形平台上配置多邊形樹、長椅、路燈與可愛小房屋
+function populateProps() { // 開始定義場景物件配置函式
+  createHouse(-13.8, -11.2, 0xfef3c7, 0xef4444, Math.PI / 6); // 平台 1 小屋
+  createPolygonTree(-14.5, -4.5, true, 0.95); // 平台 1 紫樹
+  createPolygonTree(-7.5, -12.0, false, 0.85); // 平台 1 綠樹
+  createBench(-10.2, -11.5, 0); // 平台 1 長椅
+  createStreetLamp(-7.2, -5.8); // 平台 1 路燈
+
+  createHouse(13.8, -11.0, 0xe0f2fe, 0x2563eb, -Math.PI / 5); // 平台 2 小屋
+  createPolygonTree(7.5, -11.8, false, 0.95); // 平台 2 綠樹
+  createPolygonTree(14.8, -5.0, false, 1.0); // 平台 2 綠樹
+  createBench(10.0, -11.6, 0); // 平台 2 長椅
+  createStreetLamp(7.2, -5.8); // 平台 2 路燈 1
+  createStreetLamp(13.2, -3.5); // 平台 2 路燈 2
+
+  createPolygonTree(14.5, 15.2, false, 1.15); // 平台 3 大綠樹
+  createPolygonTree(7.5, 15.0, true, 1.05); // 平台 3 紫樹
+  createPolygonTree(7.2, 8.8, false, 0.85); // 平台 3 小綠樹
+  createBench(14.2, 11.5, -Math.PI / 2); // 平台 3 長椅
+  createStreetLamp(8.8, 7.5); // 平台 3 路燈
+} // 結束場景物件配置函式
+
+// 建立地圖上的 5 個集章點（初始為空心橘色圓圈，答對後轉為實心橘色圓圈）與數學選擇題庫
+function createStampSpots() { // 開始定義集章點建立函式
+  const spotConfigs = [ // 開始定義集章點設定陣列
+    {
+      id: 1,
+      title: '集章點 1（左後島南側）',
+      x: -11.2,
+      z: -4.2,
+      question: '小島上有 3 棵綠樹和 2 棵紫樹，每棵樹有 3 顆樹冠球，請問總共有幾顆樹冠球？',
+      options: ['12 顆', '15 顆', '18 顆', '9 顆'],
+      correctIndex: 1
+    },
+    {
+      id: 2,
+      title: '集章點 2（左後島橋口）',
+      x: -7.5,
+      z: -8.8,
+      question: '一條橋長 10 公尺，公仔每秒走 2.5 公尺，請問走完這座橋需要幾秒鐘？',
+      options: ['3 秒', '4 秒', '5 秒', '6 秒'],
+      correctIndex: 1
+    },
+    {
+      id: 3,
+      title: '集章點 3（右後島廣場）',
+      x: 11.0,
+      z: -8.0,
+      question: '計算算式： 24 ÷ 3 + 7 × 2 = ？',
+      options: ['30', '22', '18', '26'],
+      correctIndex: 1
+    },
+    {
+      id: 4,
+      title: '集章點 4（右前島中央）',
+      x: 11.0,
+      z: 11.5,
+      question: '一個正方形平台的邊長是 12 公尺，請問它的周長是多少公尺？',
+      options: ['36 公尺', '48 公尺', '144 公尺', '24 公尺'],
+      correctIndex: 1
+    },
+    {
+      id: 5,
+      title: '集章點 5（右前島南側）',
+      x: 11.0,
+      z: 15.2,
+      question: '如果 3x + 5 = 20，請問 x 等於多少？',
+      options: ['3', '4', '5', '6'],
+      correctIndex: 2
+    }
+  ]; // 結束集章點設定陣列
+
+  const orangeMat = new THREE.MeshBasicMaterial({ // 建立亮橘色材質（空心與實心共用）
+    color: 0xf97316, // 鮮明橘色 (#f97316)
+    side: THREE.DoubleSide // 雙面渲染確保從任何角度都清晰可見
+  }); // 結束橘色材質設定
+
+  spotConfigs.forEach((cfg) => { // 逐一建立 5 個集章點的 3D 標記
+    const spotGroup = new THREE.Group(); // 建立集章點群組
+    spotGroup.position.set(cfg.x, 0.04, cfg.z); // 貼齊平台頂面稍上方 y = 0.04
+
+    const hollowGeo = new THREE.RingGeometry(0.62, 0.85, 32); // 建立圓環幾何體
+    hollowGeo.rotateX(-Math.PI / 2); // 水平貼平地面
+    const hollowMesh = new THREE.Mesh(hollowGeo, orangeMat); // 建立空心橘色圓圈網格
+    spotGroup.add(hollowMesh); // 加入群組（初始顯示）
+
+    const solidGeo = new THREE.CircleGeometry(0.85, 32); // 建立實心圓盤幾何體
+    solidGeo.rotateX(-Math.PI / 2); // 水平貼平地面
+    const solidMesh = new THREE.Mesh(solidGeo, orangeMat); // 建立實心橘色圓圈網格
+    solidMesh.visible = false; // 初始隱藏，等玩家答對該題後才顯示為實心橘色圓圈
+    spotGroup.add(solidMesh); // 加入群組
+
+    scene.add(spotGroup); // 將集章點標記加入 3D 場景
+
+    stampSpots.push({ // 將集章點完整資料存入全域陣列
+      ...cfg, // 展開 id, title, x, z, question, options, correctIndex
+      group: spotGroup, // 儲存 3D 群組
+      hollowMesh: hollowMesh, // 儲存空心橘色圓圈參考
+      solidMesh: solidMesh, // 儲存實心橘色圓圈參考
+      solved: false, // 標記此集章點是否已答對完成（初始 false）
+      cooldown: false // 防止剛關閉或剛離開時重複瞬間彈窗的冷卻旗標
+    }); // 結束集章點資料推入
+  }); // 結束集章點迴圈
+} // 結束集章點建立函式
+
+// 標記指定集章點為「已答對」，並將原本的空心橘色圓圈切換為實心橘色圓圈
+function markStampAsSolved(spot) { // 開始定義集章完成處理函式
+  if (!spot) return; // 安全防呆檢查
+  spot.solved = true; // 標記為已答對
+  if (spot.hollowMesh) spot.hollowMesh.visible = false; // 隱藏原本的空心橘色圓圈
+  if (spot.solidMesh) spot.solidMesh.visible = true; // 顯示實心的橘色圓圈
+} // 結束集章完成處理函式
+
+// 取得目前已完成集章的數量與是否全部完成
+function getStampProgressInfo() { // 開始定義集章進度查詢函式
+  const solvedCount = stampSpots.filter((s) => s.solved).length; // 計算已答對的集章點數量
+  const totalCount = stampSpots.length; // 總集章點數量（5 個）
+  return { // 回傳進度統計物件
+    solvedCount: solvedCount, // 已完成數
+    totalCount: totalCount, // 總數
+    allCompleted: totalCount > 0 && solvedCount === totalCount // 是否全部答對完成
+  }; // 結束回傳物件
+} // 結束集章進度查詢函式
+
+// 建立漂浮在玩家頭頂的 3D 暱稱精靈標籤（Sprite）
+function createNameTagSprite(nickname) { // 開始定義頭頂暱稱標籤函式
+  const canvas = document.createElement('canvas'); // 建立 2D 畫布繪製文字
+  canvas.width = 256; // 設定畫布寬度
+  canvas.height = 64; // 設定畫布高度
+  const ctx = canvas.getContext('2d'); // 取得 2D 繪圖上下文
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.72)'; // 設定深藍灰半透明底色
+  ctx.beginPath(); // 開始繪製路徑
+  if (ctx.roundRect) { // 檢查瀏覽器是否支援 roundRect
+    ctx.roundRect(16, 10, 224, 44, 22); // 繪製圓角矩形底框
+  } else { // 若不支援則使用一般矩形作為相容後備
+    ctx.rect(16, 10, 224, 44); // 繪製矩形底框
+  } // 結束圓角相容判斷
+  ctx.fill(); // 填滿底框
+
+  ctx.font = 'bold 26px "Microsoft JhengHei", sans-serif'; // 設定粗體字型與大小
+  ctx.fillStyle = '#ffffff'; // 設定純白文字顏色
+  ctx.textAlign = 'center'; // 文字水平置中
+  ctx.textBaseline = 'middle'; // 文字垂直置中
+  ctx.fillText(nickname || '玩家', 128, 33); // 在底框正中央繪製暱稱
+
+  const texture = new THREE.CanvasTexture(canvas); // 將畫布轉為 Three.js 紋理
+  const spriteMat = new THREE.SpriteMaterial({ map: texture, transparent: true }); // 建立永遠面向攝影機的精靈材質
+  const sprite = new THREE.Sprite(spriteMat); // 建立精靈物件
+  sprite.scale.set(2.2, 0.55, 1); // 設定精靈在 3D 空間中的寬高比例
+  return sprite; // 回傳頭頂暱稱標籤精靈
+} // 結束頭頂暱稱標籤函式
+
+// 建立可愛小寵物模型（陪伴在角色身旁）
+function createPetMesh(petColor) { // 開始定義小寵物建立函式
+  const petGroup = new THREE.Group(); // 建立寵物群組
+  const bodyMat = new THREE.MeshStandardMaterial({ color: petColor, roughness: 0.6 }); // 建立寵物毛色材質
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4 }); // 建立深色眼睛與鼻子材質
+
+  const bodyGeo = new THREE.CapsuleGeometry(0.11, 0.16, 6, 10); // 建立迷你膠囊身體
+  bodyGeo.rotateX(Math.PI / 2); // 將膠囊轉為水平方向
+  const body = new THREE.Mesh(bodyGeo, bodyMat); // 建立寵物身體網格
+  body.position.set(0, 0.16, 0); // 設定身體離地高度
+  body.castShadow = true; // 允許寵物投射陰影
+  petGroup.add(body); // 將身體加入寵物群組
+
+  const headGeo = new THREE.SphereGeometry(0.13, 12, 12); // 建立比例較大的可愛寵物圓頭
+  const head = new THREE.Mesh(headGeo, bodyMat); // 建立寵物頭部網格
+  head.position.set(0, 0.27, 0.14); // 設定頭部在身體前上方
+  head.castShadow = true; // 允許寵物頭部投射陰影
+  petGroup.add(head); // 將頭部加入寵物群組
+
+  const earGeo = new THREE.SphereGeometry(0.05, 8, 8); // 建立小耳朵球體
+  const leftEar = new THREE.Mesh(earGeo, bodyMat); // 建立左耳網格
+  leftEar.position.set(-0.09, 0.37, 0.12); // 設定左耳位置
+  petGroup.add(leftEar); // 將左耳加入群組
+  const rightEar = new THREE.Mesh(earGeo, bodyMat); // 建立右耳網格
+  rightEar.position.set(0.09, 0.37, 0.12); // 設定右耳位置
+  petGroup.add(rightEar); // 將右耳加入群組
+
+  const noseGeo = new THREE.SphereGeometry(0.025, 8, 8); // 建立小球體鼻子
+  const nose = new THREE.Mesh(noseGeo, darkMat); // 建立鼻子網格
+  nose.position.set(0, 0.26, 0.26); // 設定鼻子位於臉部最前方
+  petGroup.add(nose); // 將鼻子加入群組
+
+  const legGeo = new THREE.CapsuleGeometry(0.03, 0.06, 4, 6); // 建立迷你膠囊小短腿
+  const legOffsets = [[-0.06, 0.07, 0.09], [0.06, 0.07, 0.09], [-0.06, 0.07, -0.09], [0.06, 0.07, -0.09]]; // 四隻腳相對座標
+  legOffsets.forEach((pos) => { // 迴圈建立四隻短腿
+    const leg = new THREE.Mesh(legGeo, bodyMat); // 建立短腿網格
+    leg.position.set(pos[0], pos[1], pos[2]); // 設定短腿位置
+    petGroup.add(leg); // 將短腿加入群組
+  }); // 結束四隻短腿迴圈
+
+  return petGroup; // 回傳可愛寵物模型群組
+} // 結束小寵物建立函式
+
+// 建立大頭可愛公仔角色（頭身比約 1 : 1.5，球當頭、膠囊當身體與手腳，支援暱稱牌與配件）
+function createChibiCharacter(options) { // 開始定義可愛公仔建立函式
+  const {
+    nickname = '',
+    shirtColor = 0xef4444,
+    pantsColor = 0x334155,
+    hairColor = 0x3b2f2f,
+    hasHat = false,
+    hatColor = 0xfacc15,
+    hasBackpack = false,
+    backpackColor = 0x0ea5e9,
+    hasPet = false,
+    petColor = 0xf59e0b,
+    hasBike = false,
+    bikeColor = 0xe11d48
+  } = options; // 結束選項解構
+
+  const rootGroup = new THREE.Group(); // 建立公仔最外層根群組（正面朝向 +Z 軸）
+  const bodyRig = new THREE.Group(); // 建立公仔本體骨架群組
+  rootGroup.add(bodyRig); // 將本體骨架加入根群組
+
+  const headRadius = 0.36; // 頭部球體半徑 0.36
+  const torsoRadius = 0.21; // 膠囊軀幹半徑 0.21
+  const torsoLength = 0.24; // 膠囊軀幹中段高度 0.24
+  const legRadius = 0.085; // 膠囊腿部半徑 0.085
+  const legLength = 0.25; // 膠囊腿部中段高度 0.25
+  const armRadius = 0.072; // 膠囊手臂半徑 0.072
+  const armLength = 0.26; // 膠囊手臂中段高度 0.26
+
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xffedd5, roughness: 0.55 }); // 膚色材質
+  const shirtMat = new THREE.MeshStandardMaterial({ color: parseHexColor(shirtColor, 0xef4444), roughness: 0.65 }); // 上衣材質
+  const pantsMat = new THREE.MeshStandardMaterial({ color: parseHexColor(pantsColor, 0x334155), roughness: 0.75 }); // 褲子材質
+  const hairMat = new THREE.MeshStandardMaterial({ color: parseHexColor(hairColor, 0x3b2f2f), roughness: 0.8 }); // 髮色材質
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.2 }); // 眼睛材質
+  const blushMat = new THREE.MeshStandardMaterial({ color: 0xfda4af, roughness: 0.6 }); // 腮紅材質
+
+  const headGroup = new THREE.Group(); // 建立頭部群組
+  headGroup.position.set(0, 1.38, 0); // 將頭部中心置於 y = 1.38
+  bodyRig.add(headGroup); // 將頭部群組加入本體骨架
+
+  const headGeo = new THREE.SphereGeometry(headRadius, 20, 20); // 頭部球體
+  const headMesh = new THREE.Mesh(headGeo, skinMat); // 頭部網格
+  headMesh.castShadow = true; // 投射陰影
+  headMesh.receiveShadow = true; // 接收陰影
+  headGroup.add(headMesh); // 加入頭部群組
+
+  const eyeGeo = new THREE.SphereGeometry(0.036, 10, 10); // 眼睛球體
+  const leftEye = new THREE.Mesh(eyeGeo, eyeMat); // 左眼
+  leftEye.position.set(-0.12, 0.02, 0.33); // 左眼位置
+  headGroup.add(leftEye); // 加入左眼
+  const rightEye = new THREE.Mesh(eyeGeo, eyeMat); // 右眼
+  rightEye.position.set(0.12, 0.02, 0.33); // 右眼位置
+  headGroup.add(rightEye); // 加入右眼
+
+  const blushGeo = new THREE.SphereGeometry(0.042, 10, 10); // 腮紅球體
+  blushGeo.scale(1.2, 0.7, 0.5); // 壓扁成腮紅
+  const leftBlush = new THREE.Mesh(blushGeo, blushMat); // 左腮紅
+  leftBlush.position.set(-0.19, -0.04, 0.30); // 左腮紅位置
+  headGroup.add(leftBlush); // 加入左腮紅
+  const rightBlush = new THREE.Mesh(blushGeo, blushMat); // 右腮紅
+  rightBlush.position.set(0.19, -0.04, 0.30); // 右腮紅位置
+  headGroup.add(rightBlush); // 加入右腮紅
+
+  const hairGeo = new THREE.SphereGeometry(headRadius * 1.04, 20, 20, 0, Math.PI * 2, 0, Math.PI * 0.62); // 頭髮幾何體
+  const hairMesh = new THREE.Mesh(hairGeo, hairMat); // 頭髮網格
+  hairMesh.rotation.x = -0.32; // 微往後傾
+  hairMesh.castShadow = true; // 投射陰影
+  headGroup.add(hairMesh); // 加入頭髮
+
+  const hairBunGeo = new THREE.SphereGeometry(0.13, 12, 12); // 髮髻球體
+  const hairBun = new THREE.Mesh(hairBunGeo, hairMat); // 髮髻網格
+  hairBun.position.set(0, 0.28, -0.24); // 後腦勺位置
+  headGroup.add(hairBun); // 加入髮髻
+
+  if (hasHat) { // 若戴帽子
+    const hatGroup = new THREE.Group(); // 帽子群組
+    const hatMat = new THREE.MeshStandardMaterial({ color: parseHexColor(hatColor, 0xfacc15), roughness: 0.5 }); // 帽色材質
+    const crownGeo = new THREE.CylinderGeometry(0.24, 0.29, 0.2, 16); // 帽冠
+    const crown = new THREE.Mesh(crownGeo, hatMat); // 帽冠網格
+    crown.position.y = 0.08; // 帽冠高度
+    crown.castShadow = true; // 投射陰影
+    hatGroup.add(crown); // 加入帽冠
+
+    const brimGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.03, 18); // 帽簷
+    const brim = new THREE.Mesh(brimGeo, hatMat); // 帽簷網格
+    brim.castShadow = true; // 投射陰影
+    hatGroup.add(brim); // 加入帽簷
+
+    hatGroup.position.set(0, 0.30, -0.03); // 戴在頭頂
+    hatGroup.rotation.x = -0.12; // 稍微後仰
+    headGroup.add(hatGroup); // 加入頭部群組
+  } // 結束帽子建立
+
+  if (nickname) { // 若有暱稱則建立頭頂精靈標籤
+    const nameSprite = createNameTagSprite(nickname); // 建立暱稱標籤
+    nameSprite.position.set(0, hasHat ? 0.85 : 0.68, 0); // 標籤高度
+    headGroup.add(nameSprite); // 加入頭部群組
+  } // 結束暱稱標籤
+
+  const torsoGeo = new THREE.CapsuleGeometry(torsoRadius, torsoLength, 8, 16); // 膠囊軀幹
+  const torsoMesh = new THREE.Mesh(torsoGeo, shirtMat); // 軀幹網格
+  torsoMesh.position.set(0, 0.72, 0); // 軀幹高度
+  torsoMesh.castShadow = true; // 投射陰影
+  torsoMesh.receiveShadow = true; // 接收陰影
+  bodyRig.add(torsoMesh); // 加入本體骨架
+
+  if (hasBackpack) { // 若背背包
+    const packMat = new THREE.MeshStandardMaterial({ color: parseHexColor(backpackColor, 0x0ea5e9), roughness: 0.6 }); // 背包材質
+    const packGeo = new THREE.CapsuleGeometry(0.15, 0.16, 6, 12); // 背包幾何體
+    packGeo.scale(1.1, 1.0, 0.75); // 微壓扁
+    const backpack = new THREE.Mesh(packGeo, packMat); // 背包網格
+    backpack.position.set(0, 0.74, -0.23); // 貼在背部
+    backpack.castShadow = true; // 投射陰影
+    bodyRig.add(backpack); // 加入本體骨架
+  } // 結束背包建立
+
+  const armGeo = new THREE.CapsuleGeometry(armRadius, armLength, 6, 12); // 手臂幾何體
+  armGeo.translate(0, -(armLength / 2 + armRadius * 0.4), 0); // 肩關節對齊原點
+
+  const leftShoulderPivot = new THREE.Group(); // 左肩軸心
+  leftShoulderPivot.position.set(-0.26, 0.94, 0); // 左肩位置
+  const leftArmMesh = new THREE.Mesh(armGeo, shirtMat); // 左臂網格
+  leftArmMesh.castShadow = true; // 投射陰影
+  leftShoulderPivot.add(leftArmMesh); // 掛載左臂
+  bodyRig.add(leftShoulderPivot); // 加入骨架
+
+  const rightShoulderPivot = new THREE.Group(); // 右肩軸心
+  rightShoulderPivot.position.set(0.26, 0.94, 0); // 右肩位置
+  const rightArmMesh = new THREE.Mesh(armGeo, shirtMat); // 右臂網格
+  rightArmMesh.castShadow = true; // 投射陰影
+  rightShoulderPivot.add(rightArmMesh); // 掛載右臂
+  bodyRig.add(rightShoulderPivot); // 加入骨架
+
+  const legGeo = new THREE.CapsuleGeometry(legRadius, legLength, 6, 12); // 腿部幾何體
+  legGeo.translate(0, -(legLength / 2 + legRadius * 0.6), 0); // 髖關節對齊原點
+
+  const leftHipPivot = new THREE.Group(); // 左髖軸心
+  leftHipPivot.position.set(-0.11, 0.42, 0); // 左髖位置
+  const leftLegMesh = new THREE.Mesh(legGeo, pantsMat); // 左腿網格
+  leftLegMesh.castShadow = true; // 投射陰影
+  leftHipPivot.add(leftLegMesh); // 掛載左腿
+  bodyRig.add(leftHipPivot); // 加入骨架
+
+  const rightHipPivot = new THREE.Group(); // 右髖軸心
+  rightHipPivot.position.set(0.11, 0.42, 0); // 右髖位置
+  const rightLegMesh = new THREE.Mesh(legGeo, pantsMat); // 右腿網格
+  rightLegMesh.castShadow = true; // 投射陰影
+  rightHipPivot.add(rightLegMesh); // 掛載右腿
+  bodyRig.add(rightHipPivot); // 加入骨架
+
+  rootGroup.userData.bodyRig = bodyRig; // 存入骨架參考
+  rootGroup.userData.leftShoulder = leftShoulderPivot; // 左肩參考
+  rootGroup.userData.rightShoulder = rightShoulderPivot; // 右肩參考
+  rootGroup.userData.leftHip = leftHipPivot; // 左髖參考
+  rootGroup.userData.rightHip = rightHipPivot; // 右髖參考
+
+  if (hasBike) { // 若騎腳踏車
+    bodyRig.position.set(0, 0.36, -0.05); // 坐上車座高度
+    const frameMat = new THREE.MeshStandardMaterial({ color: parseHexColor(bikeColor, 0xe11d48), metalness: 0.35, roughness: 0.4 }); // 車架材質
+    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 }); // 車輪材質
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.6, roughness: 0.3 }); // 把手材質
+
+    const wheelGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.08, 16); // 車輪圓柱
+    wheelGeo.rotateZ(Math.PI / 2); // 側放車輪
+
+    const frontWheel = new THREE.Mesh(wheelGeo, wheelMat); // 前輪
+    frontWheel.position.set(0, 0.32, 0.56); // 前輪位置
+    frontWheel.castShadow = true; // 投射陰影
+    rootGroup.add(frontWheel); // 加入前輪
+
+    const backWheel = new THREE.Mesh(wheelGeo, wheelMat); // 後輪
+    backWheel.position.set(0, 0.32, -0.52); // 後輪位置
+    backWheel.castShadow = true; // 投射陰影
+    rootGroup.add(backWheel); // 加入後輪
+
+    const frameGeo = new THREE.BoxGeometry(0.08, 0.1, 1.08); // 車架主梁
+    const frame = new THREE.Mesh(frameGeo, frameMat); // 車架網格
+    frame.position.set(0, 0.52, 0.02); // 車架位置
+    frame.castShadow = true; // 投射陰影
+    rootGroup.add(frame); // 加入車架
+
+    const seatPostGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.35, 8); // 座管
+    const seatPost = new THREE.Mesh(seatPostGeo, metalMat); // 座管網格
+    seatPost.position.set(0, 0.65, -0.08); // 座管位置
+    rootGroup.add(seatPost); // 加入座管
+
+    const saddleGeo = new THREE.CapsuleGeometry(0.08, 0.12, 4, 8); // 坐墊
+    saddleGeo.rotateX(Math.PI / 2); // 水平放置
+    const saddle = new THREE.Mesh(saddleGeo, wheelMat); // 坐墊網格
+    saddle.position.set(0, 0.80, -0.08); // 坐墊位置
+    rootGroup.add(saddle); // 加入坐墊
+
+    const stemGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.62, 8); // 龍頭立管
+    const stem = new THREE.Mesh(stemGeo, metalMat); // 龍頭網格
+    stem.position.set(0, 0.72, 0.44); // 龍頭位置
+    stem.rotation.x = -0.25; // 微後傾
+    rootGroup.add(stem); // 加入龍頭
+
+    const handleGeo = new THREE.CylinderGeometry(0.032, 0.032, 0.58, 10); // 車把手
+    handleGeo.rotateZ(Math.PI / 2); // 橫向放置
+    const handlebar = new THREE.Mesh(handleGeo, metalMat); // 把手網格
+    handlebar.position.set(0, 1.02, 0.37); // 把手位置
+    handlebar.castShadow = true; // 投射陰影
+    rootGroup.add(handlebar); // 加入把手
+
+    leftShoulderPivot.rotation.x = -1.15; // 左手握把
+    leftShoulderPivot.rotation.z = -0.08; // 微內收
+    rightShoulderPivot.rotation.x = -1.15; // 右手握把
+    rightShoulderPivot.rotation.z = 0.08; // 微內收
+  } // 結束腳踏車建立
+
+  if (hasPet) { // 若帶寵物
+    const petMesh = createPetMesh(parseHexColor(petColor, 0xf59e0b)); // 建立寵物模型
+    petMesh.position.set(0.58, 0, -0.35); // 跟隨在右後方
+    rootGroup.add(petMesh); // 加入群組
+    rootGroup.userData.petMesh = petMesh; // 存入參考
+  } // 結束寵物建立
+
+  scene.add(rootGroup); // 加入 3D 場景
+  return rootGroup; // 回傳角色群組
+} // 結束可愛公仔建立函式
+
+// 根據 p5.js 開局設定視窗的參數建立玩家可控角色，並儲存完整設定供右上角資訊框顯示
+function spawnPlayer(config) { // 開始定義玩家生成函式
+  if (playerObj && playerObj.mesh) { // 若場上已有舊的玩家模型則先移除
+    scene.remove(playerObj.mesh); // 從場景中移除舊模型
+  } // 結束舊模型清理
+
+  const playerMesh = createChibiCharacter({ // 根據玩家選擇的外觀參數建立角色
+    nickname: config.nickname, // 玩家輸入的暱稱
+    shirtColor: config.shirtColor, // 玩家選擇的上衣顏色
+    pantsColor: 0x1e293b, // 深色長褲
+    hairColor: config.hairColor, // 玩家選擇的頭髮顏色
+    hasHat: config.hasHat, // 是否戴帽子
+    hatColor: 0xfacc15, // 亮黃色遮陽帽
+    hasBackpack: config.hasBackpack, // 是否背背包
+    backpackColor: 0x0ea5e9, // 天藍色背包
+    hasPet: config.hasPet, // 是否帶著寵物
+    petColor: 0xf59e0b, // 焦糖橘色可愛小寵物
+    hasBike: false // 玩家角色為步行探險模式
+  }); // 結束玩家角色建立
+
+  const startPos = new THREE.Vector3(-10.5, 0, -7.5); // 設定玩家初始出生點於平台 1 空曠處
+  playerMesh.position.copy(startPos); // 將玩家模型移至出生點
+
+  playerObj = { // 初始化玩家狀態與設定紀錄物件
+    mesh: playerMesh, // 綁定玩家 3D 模型
+    config: { // 儲存玩家角色設定細節
+      nickname: config.nickname, // 暱稱
+      shirtColor: config.shirtColor, // 上衣顏色色碼
+      hairColor: config.hairColor, // 頭髮顏色色碼
+      hasHat: config.hasHat, // 是否戴帽子
+      hasBackpack: config.hasBackpack, // 是否背背包
+      hasPet: config.hasPet // 是否帶著寵物
+    }, // 結束設定細節儲存
+    pos: startPos.clone(), // 玩家當前 3D 座標
+    targetPos: startPos.clone(), // 玩家點擊移動的目標 3D 座標
+    isMoving: false, // 標記目前是否正在移動中
+    speed: 4.5, // 玩家移動速度
+    radius: 0.42 // 玩家角色的圓形碰撞半徑
+  }; // 結束玩家狀態物件
+
+  gameStarted = true; // 標記玩家已按下「開始玩」，正式進入場景移動模式
+  broadcastPlayerMove(true); // 立即向伺服器同步初始位置與外觀
+} // 結束玩家生成函式
+
+// 取得玩家目前所在的平台或橋樑名稱（供右上角資訊框顯示）
+function getPlayerCurrentAreaName() { // 開始定義取得所在區域名稱函式
+  if (!playerObj) return '尚未進入場景'; // 若玩家尚未建立則回傳預設文字
+  const x = playerObj.pos.x; // 取得玩家 X 座標
+  const z = playerObj.pos.z; // 取得玩家 Z 座標
+  for (let b of walkableBounds) { // 檢查玩家座標落在哪一個平台或橋樑矩形內
+    if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) { // 符合邊界
+      return b.areaName; // 回傳該平台或橋樑名稱
+    } // 結束比對
+  } // 結束迴圈
+  return '平台邊緣'; // 預設回傳
+} // 結束取得所在區域名稱函式
+
+// 建立滑鼠點擊地面時的目標光圈指示器
+function createTargetMarker() { // 開始定義目標指示光圈函式
+  const ringGeo = new THREE.RingGeometry(0.25, 0.42, 24); // 建立圓環幾何體
+  ringGeo.rotateX(-Math.PI / 2); // 水平貼齊地面
+  const ringMat = new THREE.MeshBasicMaterial({ // 建立亮藍色發光材質
+    color: 0x0ea5e9, // 天藍色指示圈
+    side: THREE.DoubleSide, // 雙面可見
+    transparent: true, // 啟用透明度
+    opacity: 0.85 // 設定透明度
+  }); // 結束材質設定
+  targetMarker = new THREE.Mesh(ringGeo, ringMat); // 建立指示光圈網格
+  targetMarker.position.y = 0.06; // 稍微高於地面避免閃爍
+  targetMarker.visible = false; // 預設隱藏，點擊移動時才顯示
+  scene.add(targetMarker); // 將指示光圈加入場景中
+} // 結束目標指示光圈函式
+
+// 檢查指定 (x, z) 座標是否位於可行走的平台或橋面上（防止走入水面）
+function isPointOnWalkableSurface(x, z) { // 開始定義可行走地面檢查函式
+  for (let b of walkableBounds) { // 逐一檢查所有平台與橋面的可行走矩形邊界
+    if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) { // 若座標落在任一可行走矩形內
+      return true; // 回傳 true 表示此處是安全的陸地或橋面
+    } // 結束邊界比對
+  } // 結束可行走邊界迴圈
+  return false; // 若不在任何平台或橋面上（即為水面），回傳 false
+} // 結束可行走地面檢查函式
+
+// 檢查指定 (x, z) 座標是否與靜態障礙物或動態 NPC 發生碰撞
+function isCollidingWithObstacles(x, z, playerRadius) { // 開始定義障礙物碰撞檢查函式
+  for (let obs of staticObstacles) { // 逐一走訪所有靜態障礙物
+    const dx = x - obs.x; // 計算 X 軸距離差
+    const dz = z - obs.z; // 計算 Z 軸距離差
+    const minDist = playerRadius + obs.radius; // 計算兩者中心允許的最短安全距離
+    if (dx * dx + dz * dz < minDist * minDist) { // 若實際距離小於安全距離
+      return true; // 回傳 true 表示發生碰撞
+    } // 結束距離判斷
+  } // 結束靜態障礙物迴圈
+
+  for (let npc of pedestrians) { // 逐一走訪所有動態 NPC
+    const npcPos = npc.mesh.position; // 取得 NPC 當前 3D 座標
+    const dx = x - npcPos.x; // 計算 X 軸距離差
+    const dz = z - npcPos.z; // 計算 Z 軸距離差
+    const npcRadius = npc.isBike ? 0.65 : 0.42; // 騎腳踏車的 NPC 碰撞半徑較大
+    const minDist = playerRadius + npcRadius; // 計算安全距離
+    if (dx * dx + dz * dz < minDist * minDist) { // 若與 NPC 距離過近
+      return true; // 回傳 true 表示發生碰撞
+    } // 結束距離判斷
+  } // 結束動態 NPC 迴圈
+
+  return false; // 未與任何物體碰撞，回傳 false
+} // 結束障礙物碰撞檢查函式
+
+// 處理玩家滑鼠左鍵點擊場景，透過射線檢測設定新移動目標點
+function handleSceneClick(mouseX, mouseY) { // 開始定義場景點擊處理函式
+  if (!gameStarted || !playerObj || !threeCamera || activeStamp !== null) return; // 若未開始或正在答題中則忽略點擊
+
+  const ndcX = (mouseX / window.innerWidth) * 2 - 1; // 計算標準化 X 座標
+  const ndcY = -(mouseY / window.innerHeight) * 2 + 1; // 計算標準化 Y 座標
+
+  const raycaster = new THREE.Raycaster(); // 建立 Three.js 射線投射器
+  raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), threeCamera); // 從攝影機穿過滑鼠游標發射射線
+
+  const intersects = raycaster.intersectObjects(walkableMeshes, false); // 僅針對可行走的平台與橋面網格檢測交點
+
+  if (intersects.length > 0) { // 若玩家確實點擊在平台或橋面上
+    const hitPoint = intersects[0].point; // 取得第一個交點的 3D 世界座標
+
+    if (isPointOnWalkableSurface(hitPoint.x, hitPoint.z)) { // 確認落點不是水面邊緣外
+      playerObj.targetPos.set(hitPoint.x, 0, hitPoint.z); // 設定玩家新的移動目標點
+      playerObj.isMoving = true; // 啟動玩家移動狀態
+      broadcastPlayerMove(true); // 立即同步移動目標至伺服器
+
+      if (targetMarker) { // 顯示並移動地面目標指示光圈
+        targetMarker.position.set(hitPoint.x, 0.06, hitPoint.z); // 將光圈移至點擊位置
+        targetMarker.visible = true; // 顯示光圈
+      } // 結束光圈顯示設定
+    } // 結束可行走落點確認
+  } // 結束射線交點判斷
+} // 結束場景點擊處理函式
+
+// 建立多位不同外觀與行為（多點巡迴走路 / 騎腳踏車）的 NPC 可愛公仔
+function createMovers() { // 開始定義 NPC 動態角色建立函式
+  const walker1 = createChibiCharacter({
+    shirtColor: 0xef4444, pantsColor: 0x1e3a8a, hairColor: 0x451a03,
+    hasHat: true, hatColor: 0xfacc15, hasBackpack: true, backpackColor: 0x0284c7,
+    hasPet: true, petColor: 0xf59e0b, hasBike: false
+  });
+  pedestrians.push({
+    mesh: walker1, isBike: false,
+    waypoints: [
+      new THREE.Vector3(-12.5, 0, -9.0), new THREE.Vector3(-7.0, 0, -8.0),
+      new THREE.Vector3(7.0, 0, -8.0), new THREE.Vector3(12.5, 0, -8.5),
+      new THREE.Vector3(7.0, 0, -8.0), new THREE.Vector3(-7.0, 0, -8.0)
+    ],
+    currentIdx: 0, progress: 0, speed: 2.2
+  });
+
+  const walker2 = createChibiCharacter({
+    shirtColor: 0xa855f7, pantsColor: 0x334155, hairColor: 0xfbbf24,
+    hasHat: false, hasBackpack: true, backpackColor: 0xf43f5e,
+    hasPet: false, hasBike: false
+  });
+  pedestrians.push({
+    mesh: walker2, isBike: false,
+    waypoints: [
+      new THREE.Vector3(13.0, 0, -5.5), new THREE.Vector3(11.0, 0, -2.0),
+      new THREE.Vector3(11.0, 0, 6.5), new THREE.Vector3(13.5, 0, 13.5),
+      new THREE.Vector3(8.5, 0, 13.5), new THREE.Vector3(11.0, 0, 6.5), new THREE.Vector3(11.0, 0, -2.0)
+    ],
+    currentIdx: 0, progress: 0.2, speed: 2.0
+  });
+
+  const cyclist1 = createChibiCharacter({
+    shirtColor: 0x3b82f6, pantsColor: 0x1e293b, hairColor: 0xea580c,
+    hasHat: false, hasBackpack: true, backpackColor: 0xfacc15,
+    hasPet: false, hasBike: true, bikeColor: 0xe11d48
+  });
+  pedestrians.push({
+    mesh: cyclist1, isBike: true,
+    waypoints: [new THREE.Vector3(-13.0, 0, -7.2), new THREE.Vector3(13.0, 0, -7.2)],
+    currentIdx: 0, progress: 0.3, speed: 4.0
+  });
+
+  const cyclist2 = createChibiCharacter({
+    shirtColor: 0xf59e0b, pantsColor: 0x0f172a, hairColor: 0x3b2f2f,
+    hasHat: true, hatColor: 0x0284c7, hasBackpack: false,
+    hasPet: false, hasBike: true, bikeColor: 0x10b981
+  });
+  pedestrians.push({
+    mesh: cyclist2, isBike: true,
+    waypoints: [new THREE.Vector3(10.2, 0, -9.0), new THREE.Vector3(10.2, 0, 14.0)],
+    currentIdx: 0, progress: 0.6, speed: 4.2
+  });
+} // 結束 NPC 動態角色建立函式
+
+let lastAnimTime = 0; // 上一幀時間戳（秒）
+
+// 更新玩家移動、遠端同學同步及所有 NPC 動畫
+function updateSceneAnimation(timeSec) { // 開始定義場景動畫更新函式
+  const dt = lastAnimTime === 0 ? 0.016 : Math.min(timeSec - lastAnimTime, 0.1); // 計算兩幀之間的時間差（秒）
+  lastAnimTime = timeSec; // 更新上一幀時間戳
+
+  // 1. 更新 NPC 路人與腳踏車動畫
+  pedestrians.forEach((p, idx) => { // 逐一更新每一位 NPC
+    const pts = p.waypoints; // 路徑點陣列
+    const startPt = pts[p.currentIdx]; // 起點
+    const endPt = pts[(p.currentIdx + 1) % pts.length]; // 終點
+
+    const segmentDist = startPt.distanceTo(endPt); // 距離
+    const stepProgress = segmentDist > 0 ? (p.speed * dt) / segmentDist : 1; // 推進比例
+    p.progress += stepProgress; // 累加進度
+
+    if (p.progress >= 1.0) { // 若抵達終點
+      p.progress = 0.0; // 重置進度
+      p.currentIdx = (p.currentIdx + 1) % pts.length; // 切換下一個路徑點
+    } // 結束切換
+
+    const currStart = pts[p.currentIdx]; // 目前起點
+    const currEnd = pts[(p.currentIdx + 1) % pts.length]; // 目前終點
+    p.mesh.position.lerpVectors(currStart, currEnd, p.progress); // 更新 NPC 座標
+    p.mesh.lookAt(currEnd); // 面向前進方向
+
+    const { leftShoulder, rightShoulder, leftHip, rightHip, bodyRig, petMesh } = p.mesh.userData; // 關節參考
+
+    if (p.isBike) { // 騎腳踏車 NPC
+      const pedalPhase = timeSec * 10 + idx; // 踩踏相位
+      leftShoulder.rotation.x = -1.15 + Math.sin(pedalPhase) * 0.03; // 左手
+      rightShoulder.rotation.x = -1.15 - Math.sin(pedalPhase) * 0.03; // 右手
+      const pedalAngle = Math.sin(pedalPhase) * 0.55; // 踩踏角度
+      leftHip.rotation.x = -0.65 + pedalAngle; // 左腳
+      rightHip.rotation.x = -0.65 - pedalAngle; // 右腳
+    } else { // 步行 NPC
+      const walkPhase = timeSec * 8.5 + idx * 1.3; // 走路相位
+      const swingAngle = Math.sin(walkPhase) * 0.65; // 擺動角度
+      leftHip.rotation.x = swingAngle; // 左腳
+      rightHip.rotation.x = -swingAngle; // 右腳
+      leftShoulder.rotation.x = -swingAngle; // 左手
+      rightShoulder.rotation.x = swingAngle; // 右手
+      bodyRig.position.y = Math.abs(Math.sin(walkPhase)) * 0.05; // 身體起伏
+      if (petMesh) petMesh.position.y = Math.abs(Math.sin(walkPhase * 1.2)) * 0.06; // 寵物起伏
+    } // 結束 NPC 分支
+  }); // 結束 NPC 迴圈
+
+  // 2. 更新其他在線同學的 3D 位置與走路動畫
+  Object.values(remotePlayers).forEach((rp) => { // 逐一更新遠端玩家
+    updateRemotePlayerMovement(rp, dt); // 更新移動與關節動畫
+  }); // 結束遠端玩家迴圈
+
+  // 3. 更新本機玩家移動、碰撞檢測、多人位置同步與集章點觸發
+  if (gameStarted && playerObj && playerObj.mesh) { // 確認已開始且玩家存在
+    const { leftShoulder, rightShoulder, leftHip, rightHip, bodyRig, petMesh } = playerObj.mesh.userData; // 關節參考
+
+    if (playerObj.isMoving && activeStamp === null) { // 正在移動且未在答題中
+      const toTarget = new THREE.Vector3().subVectors(playerObj.targetPos, playerObj.pos); // 目標向量
+      toTarget.y = 0; // 水平面
+      const dist = toTarget.length(); // 剩餘距離
+
+      if (dist <= 0.08) { // 已抵達目標點
+        playerObj.isMoving = false; // 停止移動
+        if (targetMarker) targetMarker.visible = false; // 隱藏光圈
+        broadcastPlayerMove(true); // 同步停止狀態
+      } else { // 尚未抵達
+        const moveStep = Math.min(playerObj.speed * dt, dist); // 本幀步長
+        const dir = toTarget.clone().normalize(); // 方向向量
+
+        const lookTarget = new THREE.Vector3(playerObj.pos.x + dir.x, 0, playerObj.pos.z + dir.z); // 朝向點
+        playerObj.mesh.lookAt(lookTarget); // 轉向目標
+
+        const nextX = playerObj.pos.x + dir.x * moveStep; // 預估 X
+        const nextZ = playerObj.pos.z + dir.z * moveStep; // 預估 Z
+
+        let movedAny = false; // 是否成功移動
+
+        if (isPointOnWalkableSurface(nextX, playerObj.pos.z) && !isCollidingWithObstacles(nextX, playerObj.pos.z, playerObj.radius)) { // 檢查 X
+          playerObj.pos.x = nextX; // 更新 X
+          movedAny = true; // 標記移動
+        } // 結束 X 檢測
+
+        if (isPointOnWalkableSurface(playerObj.pos.x, nextZ) && !isCollidingWithObstacles(playerObj.pos.x, nextZ, playerObj.radius)) { // 檢查 Z
+          playerObj.pos.z = nextZ; // 更新 Z
+          movedAny = true; // 標記移動
+        } // 結束 Z 檢測
+
+        playerObj.mesh.position.copy(playerObj.pos); // 同步 3D 模型位置
+
+        if (!movedAny) { // 被障礙物或邊界擋住
+          playerObj.isMoving = false; // 停止移動
+          if (targetMarker) targetMarker.visible = false; // 隱藏光圈
+          broadcastPlayerMove(true); // 同步停止狀態
+        } else { // 正常移動與走路動畫
+          broadcastPlayerMove(false); // 節流同步移動座標
+          const walkPhase = timeSec * 11; // 走路相位
+          const swingAngle = Math.sin(walkPhase) * 0.7; // 擺動角度
+          leftHip.rotation.x = swingAngle; // 左腳
+          rightHip.rotation.x = -swingAngle; // 右腳
+          leftShoulder.rotation.x = -swingAngle; // 左手
+          rightShoulder.rotation.x = swingAngle; // 右手
+          bodyRig.position.y = Math.abs(Math.sin(walkPhase)) * 0.06; // 身體起伏
+          if (petMesh) petMesh.position.y = Math.abs(Math.sin(walkPhase * 1.2)) * 0.07; // 寵物起伏
+        } // 結束移動判斷
+      } // 結束抵達判斷
+    } else { // 站立靜止或答題中平滑回正
+      leftHip.rotation.x *= 0.82; // 左腳回正
+      rightHip.rotation.x *= 0.82; // 右腳回正
+      leftShoulder.rotation.x *= 0.82; // 左手回正
+      rightShoulder.rotation.x *= 0.82; // 右手回正
+      bodyRig.position.y *= 0.82; // 身體回正
+      if (petMesh) petMesh.position.y *= 0.82; // 寵物回正
+    } // 結束靜止回正
+
+    // 4. 檢查玩家是否走進尚未完成的「空心橘色集章點」範圍內（半徑 0.95 內）
+    stampSpots.forEach((spot) => { // 逐一檢查 5 個集章點
+      const dx = playerObj.pos.x - spot.x; // X 差值
+      const dz = playerObj.pos.z - spot.z; // Z 差值
+      const distSq = dx * dx + dz * dz; // 距離平方
+
+      if (distSq < 0.95 * 0.95) { // 踩進範圍
+        if (!spot.solved && !spot.cooldown && activeStamp === null) { // 尚未完成、無冷卻且無開啟考題
+          playerObj.isMoving = false; // 停止移動
+          if (targetMarker) targetMarker.visible = false; // 隱藏光圈
+          broadcastPlayerMove(true); // 同步停止狀態
+          if (typeof openMathQuizModal === 'function') { // 呼叫考題視窗
+            openMathQuizModal(spot); // 開啟四選一數學題
+          } // 結束呼叫
+        } // 結束觸發判斷
+      } else if (distSq > 1.35 * 1.35) { // 離開範圍後解除冷卻
+        spot.cooldown = false; // 重置冷卻
+      } // 結束距離判斷
+    }); // 結束集章點檢測
+  } // 結束玩家狀態更新
+
+  if (targetMarker && targetMarker.visible) { // 目標光圈呼吸縮放動畫
+    const pulse = 1 + Math.sin(timeSec * 8) * 0.15; // 縮放倍率
+    targetMarker.scale.set(pulse, pulse, 1); // 套用縮放
+  } // 結束光圈動畫
+} // 結束場景動畫更新函式
+
+// 根據目前的旋轉角度（cameraYaw, cameraPitch）與縮放倍率（viewSize）更新透視攝影機
+function updateCameraPosition() { // 開始定義攝影機位置更新函式
+  if (!threeCamera) return; // 若攝影機尚未建立則直接返回
+  const dist = baseDistance / viewSize; // 計算實際攝影機距離
+  const horizontalDist = dist * Math.cos(cameraPitch); // 水平投影半徑
+  threeCamera.position.x = horizontalDist * Math.sin(cameraYaw); // X 座標
+  threeCamera.position.y = dist * Math.sin(cameraPitch); // Y 高度
+  threeCamera.position.z = horizontalDist * Math.cos(cameraYaw); // Z 座標
+  threeCamera.lookAt(2, 0, 0); // 對準三座平台視覺中心
+} // 結束攝影機位置更新函式
+
+// 渲染 3D 場景的畫面函式（由 sketch.js 的 draw 呼叫）
+function renderThreeScene() { // 開始定義場景渲染函式
+  if (renderer && scene && threeCamera) { // 確認渲染器、場景與攝影機皆已就緒
+    renderer.render(scene, threeCamera); // 執行 Three.js 畫面渲染
+  } // 結束狀態確認
+} // 結束場景渲染函式
+```[cite: 3]
+
+---
+
+### 3. `sketch.js`
+
+```javascript
+// 宣告紀錄滑鼠按下與前一次座標的變數（用於區分「點擊移動」與「拖曳旋轉」）
+let prevMouseX = 0; // 紀錄上一幀滑鼠的 X 座標
+let prevMouseY = 0; // 紀錄上一幀滑鼠的 Y 座標
+let pressMouseX = 0; // 紀錄滑鼠剛按下瞬間的 X 座標
+let pressMouseY = 0; // 紀錄滑鼠剛按下瞬間的 Y 座標
+let isDraggingCamera = false; // 標記本次滑鼠按下是否已進入拖曳旋轉模式
+
+// 宣告 p5.js 開局角色設定介面控制項變數
+let p5Canvas; // p5.js 透明覆蓋層 2D 畫布
+let nameInput; // 玩家暱稱輸入框
+let shirtPicker; // 上衣顏色選擇器
+let hairPicker; // 頭髮顏色選擇器
+let hatCheckbox; // 是否戴帽子勾選框
+let backpackCheckbox; // 是否背背包勾選框
+let petCheckbox; // 是否帶著寵物勾選框
+let startButton; // 「開始玩」按鈕
+let reEditButton; // 右上角資訊框內的「重新設定」小按鈕
+
+// 宣告多人聊天與互動控制項變數
+let chatInput; // 多人聊天輸入框
+let chatSendBtn; // 多人聊天送出按鈕
+
+// 宣告數學選擇題彈窗控制項與答題狀態變數
+let quizOptionButtons = []; // 存放 4 個選擇題選項按鈕的陣列
+let quizCloseButton; // 考題視窗關閉／繼續前進按鈕
+let quizFeedbackState = 'none'; // 答題回饋狀態：'none'、'correct'、'wrong'
+let celebrationDismissed = false; // 標記玩家是否已關閉「全部答對完成訊息」慶祝視窗
+let closeCelebrationBtn; // 關閉全部完成慶祝視窗的按鈕
+
+// 宣告多人連線狀態變數（使用 mp.js）
+let mpConnected = false; // 標記是否已呼叫 MP.connect
+let mpStatusText = '連線中...'; // 顯示多人連線狀態文字
+let onlinePlayerCount = 1; // 目前在線人數（含自己至少 1 人）
+let latestMpMessage = ''; // 儲存最近收到的 MP.onMessage 或聊天訊息
+
+// 連線至全班共用伺服器（使用 MP.connect、MP.on('players')、MP.onMessage）
+function initMultiplayer(playerProfile = null) { // 開始定義多人連線初始化函式
+  if (typeof MP === 'undefined') { // 若 mp.js 尚未載入
+    mpStatusText = '未載入 mp.js'; // 更新狀態文字
+    return; // 直接返回
+  } // 結束 mp.js 存在檢查
+
+  const payload = playerProfile // 若有提供角色設定則一併帶入
+    ? {
+        nickname: playerProfile.nickname,
+        shirtColor: playerProfile.shirtColor,
+        hairColor: playerProfile.hairColor,
+        hasHat: playerProfile.hasHat,
+        hasBackpack: playerProfile.hasBackpack,
+        hasPet: playerProfile.hasPet
+      }
+    : { nickname: '小島探險家' };
+
+  if (!mpConnected && typeof MP.connect === 'function') { // 首次呼叫 MP.connect
+    MP.connect(SERVER_URL, payload); // 連線至全班共用伺服器
+    mpConnected = true; // 標記已連線
+    mpStatusText = '已連線共用伺服器'; // 更新狀態
+
+    if (typeof MP.on === 'function') { // 註冊 players 事件監聽
+      MP.on('players', (playersData) => { // 收到全班玩家列表更新
+        const selfId = MP.id || MP.selfId || null; // 嘗試取得本機 ID
+        if (typeof syncRemotePlayers === 'function') { // 同步 3D 場景中的其他同學角色
+          syncRemotePlayers(playersData, selfId); // 更新遠端玩家
+        } // 結束場景同步
+
+        if (Array.isArray(playersData)) { // 若為陣列
+          onlinePlayerCount = Math.max(1, playersData.length); // 更新人數
+        } else if (playersData && typeof playersData === 'object') { // 若為物件字典
+          onlinePlayerCount = Math.max(1, Object.keys(playersData).length); // 更新人數
+        } // 結束人數統計
+      }); // 結束 MP.on('players')
+    } // 結束 MP.on 註冊
+
+    if (typeof MP.onMessage === 'function') { // 註冊自訂訊息監聽
+      MP.onMessage((msg) => { // 收到其他同學透過 MP.send 或聊天傳來的訊息
+        if (!msg) return; // 忽略空訊息
+        if (typeof msg === 'string') { // 字串訊息
+          latestMpMessage = msg; // 儲存最新訊息
+        } else if (msg.text) { // 含 text 欄位的物件
+          latestMpMessage = msg.sender ? `${msg.sender}：${msg.text}` : msg.text; // 組合顯示文字
+        } else { // 其他物件結構
+          latestMpMessage = JSON.stringify(msg); // 轉為字串顯示
+        } // 結束訊息格式判斷
+      }); // 結束 MP.onMessage
+    } // 結束 MP.onMessage 註冊
+  } else if (playerProfile && typeof MP.progress === 'function') { // 已連線後更新玩家設定與進度
+    const progressInfo = typeof getStampProgressInfo === 'function'
+      ? getStampProgressInfo()
+      : { solvedCount: 0, totalCount: 5, allCompleted: false };
+
+    MP.progress({ // 同步角色設定與集章進度
+      profile: payload,
+      solvedCount: progressInfo.solvedCount,
+      totalCount: progressInfo.totalCount,
+      allCompleted: progressInfo.allCompleted
+    }); // 結束 MP.progress
+  } // 結束連線分支
+} // 結束多人連線初始化函式
+
+// 上報集章進度與廣播完成事件（使用 MP.progress、MP.send、MP.chat）
+function syncMultiplayerProgress(spot = null) { // 開始定義集章進度同步函式
+  if (typeof MP === 'undefined') return; // 確認 MP 存在
+  const progressInfo = typeof getStampProgressInfo === 'function'
+    ? getStampProgressInfo()
+    : { solvedCount: 0, totalCount: 5, allCompleted: false };
+
+  if (typeof MP.progress === 'function') { // 呼叫 MP.progress 上報進度
+    MP.progress({ // 傳送集章進度資料
+      solvedCount: progressInfo.solvedCount,
+      totalCount: progressInfo.totalCount,
+      allCompleted: progressInfo.allCompleted,
+      lastSpotId: spot ? spot.id : null
+    }); // 結束 MP.progress
+  } // 結束 MP.progress 呼叫
+
+  if (spot && typeof MP.send === 'function') { // 呼叫 MP.send 傳送集章事件
+    MP.send({ // 廣播答對集章點事件
+      type: 'stamp_solved',
+      nickname: playerObj && playerObj.config ? playerObj.config.nickname : '小島探險家',
+      spotId: spot.id,
+      solvedCount: progressInfo.solvedCount,
+      totalCount: progressInfo.totalCount
+    }); // 結束 MP.send
+  } // 結束 MP.send 呼叫
+
+  if (progressInfo.allCompleted && typeof MP.chat === 'function') { // 全部完成時發送慶祝聊天訊息
+    const nick = playerObj && playerObj.config ? playerObj.config.nickname : '小島探險家'; // 取得暱稱
+    MP.chat(`${nick} 已經完成全部 5 個集章挑戰！`); // 呼叫 MP.chat 發送訊息
+  } // 結束 MP.chat 呼叫
+} // 結束集章進度同步函式
+
+// p5.js 的初始化設定函式（程式啟動時執行一次）
+function setup() { // 開始定義 p5.js setup 函式
+  p5Canvas = createCanvas(windowWidth, windowHeight); // 建立全螢幕 p5.js 畫布
+  p5Canvas.position(0, 0); // 將畫布固定在視窗左上角 (0, 0)
+  p5Canvas.style('z-index', '10'); // 設定層級為 10，使其疊加在 Three.js 3D 畫布上方
+  p5Canvas.style('pointer-events', 'none'); // 讓畫布本身不阻擋滑鼠穿透，控制項則單獨開啟互動
+
+  initThreeScene(); // 初始化 Three.js 3D 場景、平台、房屋、樹木、5 個集章點與 NPC 公仔
+  initMultiplayer(); // 啟動 mp.js 連線至全班共用伺服器
+  createSetupBoxWidgets(); // 建立開局角色設定圓弧方框內的 p5.js 輸入控制項
+  createChatWidgets(); // 建立多人聊天輸入框與送出按鈕
+  createQuizWidgets(); // 建立數學選擇題圓弧方框內的 4 個選項按鈕與關閉按鈕
+  layoutAllWidgets(); // 計算並定位所有介面控制項的位置
+} // 結束 setup 函式
+
+// 建立左下角多人聊天輸入框與送出按鈕
+function createChatWidgets() { // 開始定義聊天控制項建立函式
+  chatInput = createInput(''); // 建立聊天輸入框
+  chatInput.attribute('placeholder', '輸入訊息按 Enter 聊天...'); // 提示文字
+  chatInput.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  chatInput.style('font-size', '13px'); // 字體大小
+  chatInput.style('padding', '6px 10px'); // 內邊距
+  chatInput.style('border', '2px solid #7dd3fc'); // 淺藍邊框
+  chatInput.style('border-radius', '8px'); // 圓角
+  chatInput.style('background', 'rgba(255, 255, 255, 0.95)'); // 底色
+  chatInput.style('outline', 'none'); // 移除外框
+  chatInput.style('z-index', '25'); // 層級
+  chatInput.hide(); // 進入遊戲後再顯示
+
+  chatSendBtn = createButton('送出'); // 建立送出按鈕
+  chatSendBtn.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  chatSendBtn.style('font-size', '13px'); // 字體大小
+  chatSendBtn.style('font-weight', 'bold'); // 粗體
+  chatSendBtn.style('color', '#ffffff'); // 白字
+  chatSendBtn.style('background', '#0284c7'); // 藍底
+  chatSendBtn.style('border', 'none'); // 無邊框
+  chatSendBtn.style('border-radius', '8px'); // 圓角
+  chatSendBtn.style('cursor', 'pointer'); // 手形游標
+  chatSendBtn.style('z-index', '25'); // 層級
+  chatSendBtn.hide(); // 進入遊戲後再顯示
+
+  const sendChatMessage = () => { // 發送聊天訊息處理函式
+    const text = chatInput.value().trim(); // 取得輸入內容並去頭尾空白
+    if (!text) return; // 空訊息不送出
+    const nick = (playerObj && playerObj.config && playerObj.config.nickname) || '小島探險家'; // 取得暱稱
+    const fullMsg = `${nick}：${text}`; // 組合訊息
+    if (typeof MP !== 'undefined' && typeof MP.chat === 'function') { // 呼叫 mp.js 的 MP.chat
+      MP.chat(fullMsg); // 發送聊天訊息
+    } // 結束 MP.chat 呼叫
+    if (typeof MP !== 'undefined' && typeof MP.send === 'function') { // 同步廣播訊息物件
+      MP.send({ type: 'chat', sender: nick, text: text }); // 傳送訊息事件
+    } // 結束 MP.send
+    latestMpMessage = fullMsg; // 更新本機最新訊息顯示
+    chatInput.value(''); // 清空輸入框
+  }; // 結束發送處理
+
+  chatSendBtn.mousePressed(sendChatMessage); // 點擊送出按鈕發送
+  chatInput.elt.addEventListener('keydown', (e) => { // 監聽 Enter 鍵
+    if (e.key === 'Enter') { // 按下 Enter
+      e.preventDefault(); // 防止預設行為
+      sendChatMessage(); // 發送訊息
+    } // 結束 Enter 判斷
+  }); // 結束鍵盤事件
+} // 結束聊天控制項建立函式
+
+// 建立開局設定圓弧方框內的 p5.js 表單控制項
+function createSetupBoxWidgets() { // 開始定義開局控制項建立函式
+  nameInput = createInput('小島探險家'); // 建立預設文字為「小島探險家」的輸入框
+  nameInput.attribute('maxlength', '12'); // 限制最多輸入 12 個字元
+  nameInput.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定繁體中文字型
+  nameInput.style('font-size', '14px'); // 設定字體大小
+  nameInput.style('padding', '6px 10px'); // 設定內邊距
+  nameInput.style('border', '2px solid #cbd5e1'); // 設定淺灰邊框
+  nameInput.style('border-radius', '8px'); // 設定圓角邊框
+  nameInput.style('outline', 'none'); // 移除聚焦外框
+  nameInput.style('z-index', '20'); // 確保顯示在畫布最上層
+
+  shirtPicker = createColorPicker('#ff6b6b'); // 建立預設珊瑚紅色的上衣顏色選擇器
+  shirtPicker.style('border', 'none'); // 移除預設邊框
+  shirtPicker.style('background', 'transparent'); // 透明背景
+  shirtPicker.style('cursor', 'pointer'); // 手形游標
+  shirtPicker.style('z-index', '20'); // 顯示在最上層
+
+  hairPicker = createColorPicker('#3b2f2f'); // 建立預設深棕色的頭髮顏色選擇器
+  hairPicker.style('border', 'none'); // 移除預設邊框
+  hairPicker.style('background', 'transparent'); // 透明背景
+  hairPicker.style('cursor', 'pointer'); // 手形游標
+  hairPicker.style('z-index', '20'); // 顯示在最上層
+
+  hatCheckbox = createCheckbox(' 戴遮陽帽', true); // 預設勾選戴帽子
+  hatCheckbox.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  hatCheckbox.style('font-size', '14px'); // 設定字體大小
+  hatCheckbox.style('color', '#1e293b'); // 設定深色文字
+  hatCheckbox.style('cursor', 'pointer'); // 手形游標
+  hatCheckbox.style('z-index', '20'); // 顯示在最上層
+
+  backpackCheckbox = createCheckbox(' 背小背包', true); // 預設勾選背背包
+  backpackCheckbox.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  backpackCheckbox.style('font-size', '14px'); // 設定字體大小
+  backpackCheckbox.style('color', '#1e293b'); // 設定深色文字
+  backpackCheckbox.style('cursor', 'pointer'); // 手形游標
+  backpackCheckbox.style('z-index', '20'); // 顯示在最上層
+
+  petCheckbox = createCheckbox(' 帶小寵物', true); // 預設勾選帶寵物
+  petCheckbox.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  petCheckbox.style('font-size', '14px'); // 設定字體大小
+  petCheckbox.style('color', '#1e293b'); // 設定深色文字
+  petCheckbox.style('cursor', 'pointer'); // 手形游標
+  petCheckbox.style('z-index', '20'); // 顯示在最上層
+
+  startButton = createButton('開始玩'); // 建立按鈕並顯示「開始玩」
+  startButton.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  startButton.style('font-size', '16px'); // 設定字體大小
+  startButton.style('font-weight', 'bold'); // 設定粗體字
+  startButton.style('color', '#ffffff'); // 設定白色文字
+  startButton.style('background', '#0284c7'); // 設定亮藍色按鈕底色
+  startButton.style('border', 'none'); // 無邊框
+  startButton.style('border-radius', '12px'); // 圓角按鈕
+  startButton.style('cursor', 'pointer'); // 手形游標
+  startButton.style('box-shadow', '0 4px 10px rgba(2, 132, 199, 0.35)'); // 柔和陰影
+  startButton.style('z-index', '20'); // 顯示在最上層
+  startButton.mousePressed(onStartPlayClicked); // 綁定按下「開始玩」的處理函式
+
+  reEditButton = createButton('重新設定角色'); // 建立右上角資訊框內的重新設定按鈕
+  reEditButton.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  reEditButton.style('font-size', '12px'); // 設定小字體
+  reEditButton.style('font-weight', 'bold'); // 粗體
+  reEditButton.style('color', '#0284c7'); // 藍色文字
+  reEditButton.style('background', '#e0f2fe'); // 淺藍底色
+  reEditButton.style('border', '1px solid #7dd3fc'); // 淺藍邊框
+  reEditButton.style('border-radius', '8px'); // 圓角
+  reEditButton.style('padding', '4px 10px'); // 內邊距
+  reEditButton.style('cursor', 'pointer'); // 手形游標
+  reEditButton.style('z-index', '20'); // 顯示在最上層
+  reEditButton.hide(); // 開局設定階段先隱藏
+  reEditButton.mousePressed(onReEditClicked); // 綁定點擊事件
+} // 結束開局控制項建立函式
+
+// 建立集章點數學選擇題圓弧方框的 4 個選項按鈕與關閉按鈕
+function createQuizWidgets() { // 開始定義考題按鈕建立函式
+  for (let i = 0; i < 4; i++) { // 迴圈建立 4 個選項按鈕
+    const btn = createButton(''); // 建立按鈕
+    btn.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定繁體中文字型
+    btn.style('font-size', '15px'); // 設定字體大小
+    btn.style('font-weight', 'bold'); // 粗體字
+    btn.style('color', '#1e293b'); // 深炭灰色文字
+    btn.style('background', '#f8fafc'); // 淺灰白底色
+    btn.style('border', '2px solid #cbd5e1'); // 淺灰邊框
+    btn.style('border-radius', '12px'); // 圓角按鈕
+    btn.style('cursor', 'pointer'); // 手形游標
+    btn.style('text-align', 'left'); // 文字靠左對齊
+    btn.style('padding', '0 16px'); // 左右內距
+    btn.style('z-index', '30'); // 顯示在最上層
+    btn.hide(); // 預設隱藏，踩到集章點時才顯示
+    btn.mousePressed(() => onSelectQuizOption(i)); // 綁定選擇第 i 個選項的處理函式
+    quizOptionButtons.push(btn); // 加入選項按鈕陣列
+  } // 結束 4 個選項按鈕建立迴圈
+
+  quizCloseButton = createButton('繼續探索'); // 建立關閉按鈕
+  quizCloseButton.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  quizCloseButton.style('font-size', '14px'); // 設定字體大小
+  quizCloseButton.style('font-weight', 'bold'); // 粗體
+  quizCloseButton.style('color', '#ffffff'); // 白色文字
+  quizCloseButton.style('background', '#64748b'); // 灰藍色底色
+  quizCloseButton.style('border', 'none'); // 無邊框
+  quizCloseButton.style('border-radius', '10px'); // 圓角
+  quizCloseButton.style('cursor', 'pointer'); // 手形游標
+  quizCloseButton.style('z-index', '30'); // 顯示在最上層
+  quizCloseButton.hide(); // 預設隱藏
+  quizCloseButton.mousePressed(closeMathQuizModal); // 綁定關閉考題視窗函式
+
+  closeCelebrationBtn = createButton('太棒了！繼續逛逛'); // 建立慶祝視窗關閉按鈕
+  closeCelebrationBtn.style('font-family', '"Microsoft JhengHei", sans-serif'); // 設定字型
+  closeCelebrationBtn.style('font-size', '15px'); // 設定字體大小
+  closeCelebrationBtn.style('font-weight', 'bold'); // 粗體
+  closeCelebrationBtn.style('color', '#ffffff'); // 白色文字
+  closeCelebrationBtn.style('background', '#f97316'); // 亮橘色底色
+  closeCelebrationBtn.style('border', 'none'); // 無邊框
+  closeCelebrationBtn.style('border-radius', '12px'); // 圓角
+  closeCelebrationBtn.style('cursor', 'pointer'); // 手形游標
+  closeCelebrationBtn.style('z-index', '35'); // 顯示在最上層
+  closeCelebrationBtn.hide(); // 預設隱藏
+  closeCelebrationBtn.mousePressed(() => { // 綁定點擊關閉慶祝視窗
+    celebrationDismissed = true; // 標記玩家已關閉慶祝視窗
+    closeCelebrationBtn.hide(); // 隱藏按鈕
+  }); // 結束慶祝按鈕事件
+} // 結束考題按鈕建立函式
+
+// 動態計算並對齊所有 UI 圓弧方框內部控制項的位置
+function layoutAllWidgets() { // 開始定義控制項排版函式
+  const boxW = 360; // 開局設定圓弧方框寬度
+  const boxH = 385; // 開局設定圓弧方框高度
+  const boxX = (width - boxW) / 2; // 水平置中 X 座標
+  const boxY = (height - boxH) / 2; // 垂直置中 Y 座標
+
+  if (nameInput) { nameInput.position(boxX + 125, boxY + 74); nameInput.size(195, 24); }
+  if (shirtPicker) { shirtPicker.position(boxX + 125, boxY + 124); shirtPicker.size(65, 32); }
+  if (hairPicker) { hairPicker.position(boxX + 255, boxY + 124); hairPicker.size(65, 32); }
+  if (hatCheckbox) hatCheckbox.position(boxX + 36, boxY + 185);
+  if (backpackCheckbox) backpackCheckbox.position(boxX + 142, boxY + 185);
+  if (petCheckbox) petCheckbox.position(boxX + 248, boxY + 185);
+  if (startButton) { startButton.position(boxX + 36, boxY + 312); startButton.size(boxW - 72, 44); }
+
+  if (reEditButton) {
+    const hudW = 285;
+    const hudX = width - hudW - 20;
+    const hudY = 20;
+    reEditButton.position(hudX + hudW - 110, hudY + 14);
+  }
+
+  if (chatInput && chatSendBtn) {
+    const cx = 20;
+    const cy = height - 52;
+    chatInput.position(cx, cy);
+    chatInput.size(220, 32);
+    chatSendBtn.position(cx + 228, cy);
+    chatSendBtn.size(56, 32);
+  }
+
+  const qW = 420;
+  const qH = 420;
+  const qX = (width - qW) / 2;
+  const qY = (height - qH) / 2;
+
+  for (let i = 0; i < quizOptionButtons.length; i++) {
+    const btn = quizOptionButtons[i];
+    btn.position(qX + 32, qY + 150 + i * 48);
+    btn.size(qW - 64, 40);
+  }
+
+  if (quizCloseButton) {
+    quizCloseButton.position(qX + (qW - 140) / 2, qY + 362);
+    quizCloseButton.size(140, 38);
+  }
+
+  if (closeCelebrationBtn) {
+    const cW = 360;
+    const cH = 220;
+    const cX = (width - cW) / 2;
+    const cY = (height - cH) / 2;
+    closeCelebrationBtn.position(cX + (cW - 180) / 2, cY + 156);
+    closeCelebrationBtn.size(180, 42);
+  }
+} // 結束所有控制項排版函式
+
+// 開啟集章點數學選擇題圓弧方框（由 scene.js 在玩家踩到空心橘色圓圈時呼叫）
+function openMathQuizModal(spot) { // 開始定義開啟考題方框函式
+  activeStamp = spot; // 設定目前正在作答的集章點
+  quizFeedbackState = 'none'; // 重置答題回饋為未作答狀態
+  layoutAllWidgets(); // 確保按鈕位置對齊視窗中央
+
+  const optionPrefixes = ['A. ', 'B. ', 'C. ', 'D. ']; // 四個選項前綴字母
+  for (let i = 0; i < 4; i++) { // 更新並顯示 4 個選項按鈕文字與樣式
+    const btn = quizOptionButtons[i]; // 取得第 i 個按鈕
+    btn.html(optionPrefixes[i] + spot.options[i]); // 填入選項文字
+    btn.style('background', '#f8fafc'); // 恢復預設淺灰白底色
+    btn.style('border', '2px solid #cbd5e1'); // 恢復預設邊框
+    btn.style('color', '#1e293b'); // 恢復深色文字
+    btn.removeAttribute('disabled'); // 解除停用狀態允許點擊
+    btn.show(); // 顯示選項按鈕
+  } // 結束選項按鈕設定
+
+  quizCloseButton.html('稍後再答'); // 設定底部關閉按鈕文字
+  quizCloseButton.style('background', '#64748b'); // 灰藍色底色
+  quizCloseButton.show(); // 顯示關閉按鈕
+} // 結束開啟考題方框函式
+
+// 當玩家點擊四個數學選項之一時執行判斷（答對顯示打勾並把圓圈變實心橘色，答錯顯示打叉）
+function onSelectQuizOption(selectedIndex) { // 開始定義選項點擊判斷函式
+  if (!activeStamp || quizFeedbackState === 'correct') return; // 若已答對則不再重複觸發
+
+  if (selectedIndex === activeStamp.correctIndex) { // 1. 玩家答對了！
+    quizFeedbackState = 'correct'; // 切換狀態為答對
+    markStampAsSolved(activeStamp); // 將該地點的空心橘色圓圈改畫為實心橘色圓圈
+    syncMultiplayerProgress(activeStamp); // 透過 mp.js 同步集章進度與廣播
+
+    for (let i = 0; i < 4; i++) { // 走訪四個選項按鈕
+      const btn = quizOptionButtons[i]; // 取得按鈕
+      btn.attribute('disabled', ''); // 鎖定按鈕避免重複點擊
+      if (i === selectedIndex) { // 正確選項顯示亮綠色
+        btn.style('background', '#dcfce7'); // 淺綠底色
+        btn.style('border', '2px solid #16a34a'); // 深綠邊框
+        btn.style('color', '#15803d'); // 深綠文字
+      } // 結束正確選項樣式
+    } // 結束選項樣式更新
+
+    quizCloseButton.html('完成集章！繼續前進'); // 更新底部按鈕文字
+    quizCloseButton.style('background', '#16a34a'); // 改為綠色確認按鈕
+  } else { // 2. 玩家答錯了！
+    quizFeedbackState = 'wrong'; // 切換狀態為答錯
+    const wrongBtn = quizOptionButtons[selectedIndex]; // 取得答錯的選項按鈕
+    wrongBtn.style('background', '#fee2e2'); // 淺紅底色
+    wrongBtn.style('border', '2px solid #dc2626'); // 紅色邊框
+    wrongBtn.style('color', '#b91c1c'); // 紅色文字
+  } // 結束答對與答錯判斷
+} // 結束選項點擊判斷函式
+
+// 關閉數學選擇題圓弧方框並恢復玩家自由移動
+function closeMathQuizModal() { // 開始定義關閉考題方框函式
+  if (activeStamp) { // 若有開啟中的集章點
+    activeStamp.cooldown = true; // 設定短暫冷卻避免站在原地立刻又彈出視窗
+  } // 結束冷卻設定
+  activeStamp = null; // 清除目前考題狀態
+  quizFeedbackState = 'none'; // 重置回饋狀態
+
+  for (let btn of quizOptionButtons) { // 隱藏所有 4 個選項按鈕
+    btn.hide(); // 隱藏按鈕
+  } // 結束隱藏選項迴圈
+  if (quizCloseButton) quizCloseButton.hide(); // 隱藏底部關閉按鈕
+
+  const progressInfo = getStampProgressInfo(); // 取得目前集章進度
+  if (progressInfo.allCompleted && !celebrationDismissed && closeCelebrationBtn) { // 全部答對且尚未關閉過
+    layoutAllWidgets(); // 對齊按鈕位置
+    closeCelebrationBtn.show(); // 顯示慶祝視窗關閉按鈕
+  } // 結束全部完成按鈕顯示
+} // 結束關閉考題方框函式
+
+// 當玩家按下「開始玩」按鈕時執行：建立玩家角色、連線同步設定並進入場景移動模式
+function onStartPlayClicked() { // 開始定義「開始玩」點擊處理函式
+  const nicknameVal = nameInput.value().trim() || '小島探險家'; // 讀取玩家輸入的暱稱
+  const shirtVal = shirtPicker.value(); // 讀取上衣顏色十六進位色碼
+  const hairVal = hairPicker.value(); // 讀取頭髮顏色十六進位色碼
+  const hatVal = hatCheckbox.checked(); // 讀取是否戴帽子
+  const backpackVal = backpackCheckbox.checked(); // 讀取是否背背包
+  const petVal = petCheckbox.checked(); // 讀取是否帶寵物
+
+  const playerConfig = { // 組合玩家設定物件
+    nickname: nicknameVal,
+    shirtColor: shirtVal,
+    hairColor: hairVal,
+    hasHat: hatVal,
+    hasBackpack: backpackVal,
+    hasPet: petVal
+  }; // 結束設定物件
+
+  spawnPlayer(playerConfig); // 呼叫 scene.js 生成 3D 玩家公仔並開啟移動權限
+  initMultiplayer(playerConfig); // 連線並同步角色設定至全班共用伺服器
+
+  nameInput.hide(); // 隱藏暱稱輸入框
+  shirtPicker.hide(); // 隱藏上衣顏色選擇器
+  hairPicker.hide(); // 隱藏頭髮顏色選擇器
+  hatCheckbox.hide(); // 隱藏帽子勾選框
+  backpackCheckbox.hide(); // 隱藏背包勾選框
+  petCheckbox.hide(); // 隱藏寵物勾選框
+  startButton.hide(); // 隱藏「開始玩」按鈕
+
+  layoutAllWidgets(); // 更新控制項位置
+  reEditButton.show(); // 顯示重新設定按鈕
+  if (chatInput) chatInput.show(); // 顯示聊天輸入框
+  if (chatSendBtn) chatSendBtn.show(); // 顯示聊天送出按鈕
+} // 結束「開始玩」點擊處理函式
+
+// 當玩家點擊右上角「重新設定角色」時，重新顯示開局設定圓弧方框
+function onReEditClicked() { // 開始定義重新設定處理函式
+  if (activeStamp !== null) closeMathQuizModal(); // 若正開啟考題則先關閉
+  gameStarted = false; // 暫停場景點擊移動
+  if (playerObj) { // 若玩家物件存在
+    playerObj.isMoving = false; // 停止玩家當前移動
+    if (typeof broadcastPlayerMove === 'function') broadcastPlayerMove(true); // 同步停止狀態
+  } // 結束玩家狀態處理
+
+  nameInput.show(); // 顯示暱稱輸入框
+  shirtPicker.show(); // 顯示上衣顏色選擇器
+  hairPicker.show(); // 顯示頭髮顏色選擇器
+  hatCheckbox.show(); // 顯示帽子勾選框
+  backpackCheckbox.show(); // 顯示背包勾選框
+  petCheckbox.show(); // 顯示寵物勾選框
+  startButton.show(); // 顯示「開始玩」按鈕
+  reEditButton.hide(); // 隱藏重新設定按鈕
+  if (chatInput) chatInput.hide(); // 隱藏聊天輸入框
+  if (chatSendBtn) chatSendBtn.hide(); // 隱藏聊天送出按鈕
+} // 結束重新設定處理函式
+
+// p5.js 的主繪圖迴圈函式（每秒執行約 60 次）
+function draw() { // 開始定義 p5.js draw 函式
+  const timeSec = millis() / 1000.0; // 取得程式經過的總秒數
+  updateSceneAnimation(timeSec); // 更新 3D 場景中 NPC、遠端同學與玩家的移動及動畫狀態
+  renderThreeScene(); // 渲染最新的 Three.js 3D 畫面
+
+  clear(); // 清除上一幀的 2D 繪圖保持背景透明
+
+  if (!gameStarted) { // 1. 尚未按下「開始玩」時，顯示中央開局角色設定圓弧方框
+    drawInitialSetupBox(); // 繪製開局設定方框
+  } else { // 2. 已進入遊戲後，同時顯示左上角集章進度方框、右上角玩家資訊方框與聊天提示
+    drawTopLeftStampProgressBox(); // 繪製左上角「5 個集章點打勾進度」圓弧方框
+    drawTopRightPlayerInfoBox(); // 繪製右上角「玩家角色設定與實際即時資訊」圓弧方框
+    drawLatestChatBanner(); // 繪製左下角聊天輸入框上方的最新訊息列
+
+    if (activeStamp !== null) { // 3. 若玩家踩到集章點觸發考題，在畫面中央繪製四選一數學選擇題圓弧方框
+      drawMathQuizBox(); // 繪製數學選擇題與打勾/打叉回饋方框
+    } else { // 若無開啟考題，檢查是否 5 題全部答對並顯示完成訊息
+      const progressInfo = getStampProgressInfo(); // 取得進度統計
+      if (progressInfo.allCompleted && !celebrationDismissed) { // 全部答對且玩家尚未關閉慶祝視窗
+        drawAllCompletedCelebrationBox(); // 繪製全部答對完成訊息圓弧方框
+      } // 結束全部完成視窗判斷
+    } // 結束考題與完成視窗分支
+  } // 結束介面狀態切換判斷
+} // 結束 draw 函式
+
+// 在左下角聊天框上方繪製最新聊天或多人訊息提示條
+function drawLatestChatBanner() { // 開始定義最新聊天提示條函式
+  const bannerW = 284; // 提示條寬度
+  const bannerH = 26; // 提示條高度
+  const bx = 20; // 左邊界
+  const by = height - 84; // 位於聊天輸入框上方
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42, 185); // 深藍灰半透明底色
+  rect(bx, by, bannerW, bannerH, 8); // 圓角底框
+
+  fill(255, 255, 255); // 白字
+  textFont('Microsoft JhengHei'); // 字型
+  textAlign(LEFT, CENTER); // 靠左垂直置中
+  textSize(12); // 字體大小
+  textStyle(NORMAL); // 一般字重
+  const displayMsg = latestMpMessage ? `💬 ${latestMpMessage}` : `💬 已連線共用伺服器（在線 ${onlinePlayerCount} 人）`; // 顯示文字
+  text(displayMsg.slice(0, 28), bx + 10, by + bannerH / 2 + 1); // 繪製訊息
+} // 結束最新聊天提示條函式
+
+// 在場景「左上角」繪製 5 個集章點的打勾進度圓弧方框
+function drawTopLeftStampProgressBox() { // 開始定義左上角集章進度方框函式
+  const progressInfo = getStampProgressInfo(); // 取得目前已完成與總數資訊
+  const boxW = 285; // 左上角進度方框寬度
+  const boxH = 128; // 左上角進度方框高度
+  const boxX = 20; // 距離視窗左邊界 20 像素
+  const boxY = 20; // 距離視窗頂部 20 像素
+  const r = 18; // 圓弧半徑 18 像素
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42, 45); // 半透明深色陰影
+  rect(boxX + 3, boxY + 5, boxW, boxH, r); // 繪製陰影方框
+
+  stroke(progressInfo.allCompleted ? color(249, 115, 22) : color(253, 186, 116)); // 橘色系外框線
+  strokeWeight(2); // 邊框粗細
+  fill(255, 255, 255, 236); // 潔白微透明底色
+  rect(boxX, boxY, boxW, boxH, r); // 繪製左上角圓弧方框
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42); // 深炭灰文字
+  textFont('Microsoft JhengHei'); // 設定字型
+  textAlign(LEFT, CENTER); // 靠左垂直置中
+  textSize(15); // 標題字體大小
+  textStyle(BOLD); // 粗體
+  text('小島集章挑戰進度', boxX + 16, boxY + 24); // 左上角方框標題
+
+  fill(progressInfo.allCompleted ? color(22, 163, 74) : color(234, 88, 12)); // 進度顏色
+  textAlign(RIGHT, CENTER); // 靠右對齊
+  textSize(14); // 字體大小
+  text(`${progressInfo.solvedCount} / ${progressInfo.totalCount}`, boxX + boxW - 16, boxY + 24); // 顯示進度分數
+
+  const startX = boxX + 40; // 第一個集章圓圈中心 X 座標
+  const circleY = boxY + 66; // 集章圓圈中心 Y 座標
+  const gap = 51; // 每個圓圈之間的水平間距
+
+  stampSpots.forEach((spot, idx) => { // 逐一繪製 5 個集章點狀態圖示
+    const cx = startX + idx * gap; // 圓圈中心 X
+
+    if (spot.solved) { // 已答對：實心橘圈 + 白勾
+      noStroke(); // 無邊框
+      fill(249, 115, 22); // 亮橘色
+      ellipse(cx, circleY, 34, 34); // 實心圓
+
+      stroke(255, 255, 255); // 白線
+      strokeWeight(3.2); // 粗細
+      noFill(); // 不填滿
+      beginShape(); // 開始打勾
+      vertex(cx - 8, circleY); // 左起點
+      vertex(cx - 2, circleY + 6); // 底部轉折
+      vertex(cx + 9, circleY - 6); // 右上終點
+      endShape(); // 結束打勾
+    } else { // 未答對：空心橘圈 + 編號
+      stroke(249, 115, 22); // 橘框
+      strokeWeight(2.5); // 粗細
+      fill(255, 247, 237); // 淡橘白底
+      ellipse(cx, circleY, 34, 34); // 空心圓
+
+      noStroke(); // 無邊框
+      fill(234, 88, 12); // 深橘字
+      textAlign(CENTER, CENTER); // 置中
+      textSize(13); // 大小
+      textStyle(BOLD); // 粗體
+      text(spot.id, cx, circleY + 1); // 編號 1~5
+    } // 結束分支
+  }); // 結束迴圈
+
+  noStroke(); // 無邊框
+  textAlign(CENTER, CENTER); // 置中
+  textSize(12.5); // 大小
+  if (progressInfo.allCompleted) { // 全部完成
+    fill(22, 163, 74); // 綠色
+    textStyle(BOLD); // 粗體
+    text('🎉 恭喜全部答對！所有集章已完成！', boxX + boxW / 2, boxY + 106); // 完成提示
+  } else { // 進行中
+    fill(100, 116, 139); // 灰藍
+    textStyle(NORMAL); // 一般
+    text(`在線 ${onlinePlayerCount} 人｜踩空心橘圈答題集章！`, boxX + boxW / 2, boxY + 106); // 顯示在線人數與提示
+  } // 結束底部文字
+} // 結束左上角集章進度方框函式
+
+// 在畫面中央繪製「數學四選一考題」圓弧方框，並根據作答結果顯示打勾 ✓ 或打叉 ✗ 符號
+function drawMathQuizBox() { // 開始定義數學考題方框函式
+  if (!activeStamp) return; // 確認有作用中的集章點
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42, 110); // 半透明遮罩
+  rect(0, 0, width, height); // 覆蓋全畫面
+
+  const qW = 420; // 方框寬度
+  const qH = 420; // 方框高度
+  const qX = (width - qW) / 2; // 水平置中 X
+  const qY = (height - qH) / 2; // 垂直置中 Y
+  const r = 24; // 圓弧半徑
+
+  fill(0, 0, 0, 55); // 陰影
+  rect(qX + 4, qY + 8, qW, qH, r); // 陰影方框
+
+  if (quizFeedbackState === 'correct') { // 答對
+    stroke(22, 163, 74); // 綠框
+  } else if (quizFeedbackState === 'wrong') { // 答錯
+    stroke(220, 38, 38); // 紅框
+  } else { // 未作答
+    stroke(249, 115, 22); // 橘框
+  } // 結束邊框色
+  strokeWeight(3); // 線寬
+  fill(255, 255, 255, 252); // 白底
+  rect(qX, qY, qW, qH, r); // 主方框
+
+  noStroke(); // 無邊框
+  fill(234, 88, 12); // 橘字
+  textFont('Microsoft JhengHei'); // 字型
+  textAlign(LEFT, CENTER); // 靠左
+  textSize(16); // 大小
+  textStyle(BOLD); // 粗體
+  text(`📍 ${activeStamp.title} — 數學挑戰`, qX + 28, qY + 30); // 標題
+
+  stroke(226, 232, 240); // 分隔線
+  strokeWeight(1.5); // 粗細
+  line(qX + 24, qY + 52, qX + qW - 24, qY + 52); // 繪製分隔線
+
+  noStroke(); // 無邊框
+  fill(30, 41, 59); // 深色文字
+  textAlign(LEFT, TOP); // 靠左上
+  textSize(15.5); // 大小
+  textStyle(BOLD); // 粗體
+  text(activeStamp.question, qX + 32, qY + 66, qW - 64, 76); // 題目內容
+
+  if (quizFeedbackState === 'correct') { // 答對打勾
+    const iconX = qX + qW - 44; // X
+    const iconY = qY + 30; // Y
+    noStroke(); // 無邊框
+    fill(22, 163, 74); // 綠底
+    ellipse(iconX, iconY, 32, 32); // 圓形
+
+    stroke(255, 255, 255); // 白勾
+    strokeWeight(3.5); // 粗細
+    noFill(); // 不填滿
+    beginShape(); // 打勾
+    vertex(iconX - 8, iconY); // 左
+    vertex(iconX - 2, iconY + 6); // 下
+    vertex(iconX + 8, iconY - 6); // 右上
+    endShape(); // 結束
+
+    noStroke(); // 無邊框
+    fill(22, 163, 74); // 綠字
+    textAlign(CENTER, CENTER); // 置中
+    textSize(13.5); // 大小
+    text('✓ 答對了！地點已蓋上實心橘色印章！', qX + qW / 2, qY + 346); // 提示
+  } else if (quizFeedbackState === 'wrong') { // 答錯打叉
+    const iconX = qX + qW - 44; // X
+    const iconY = qY + 30; // Y
+    noStroke(); // 無邊框
+    fill(220, 38, 38); // 紅底
+    ellipse(iconX, iconY, 32, 32); // 圓形
+
+    stroke(255, 255, 255); // 白叉
+    strokeWeight(3.5); // 粗細
+    line(iconX - 6, iconY - 6, iconX + 6, iconY + 6); // 斜線 1
+    line(iconX + 6, iconY - 6, iconX - 6, iconY + 6); // 斜線 2
+
+    noStroke(); // 無邊框
+    fill(220, 38, 38); // 紅字
+    textAlign(CENTER, CENTER); // 置中
+    textSize(13.5); // 大小
+    text('✗ 答錯囉！請再算算看其他選項！', qX + qW / 2, qY + 346); // 提示
+  } // 結束回饋繪製
+} // 結束數學考題方框函式
+
+// 當 5 個集章點全部答對後，在畫面中央顯示「全部完成訊息」慶祝圓弧方框
+function drawAllCompletedCelebrationBox() { // 開始定義全部完成慶祝方框函式
+  noStroke(); // 無邊框
+  fill(15, 23, 42, 110); // 遮罩
+  rect(0, 0, width, height); // 全畫面
+
+  const cW = 360; // 寬度
+  const cH = 220; // 高度
+  const cX = (width - cW) / 2; // 置中 X
+  const cY = (height - cH) / 2; // 置中 Y
+  const r = 24; // 圓弧半徑
+
+  fill(0, 0, 0, 50); // 陰影
+  rect(cX + 4, cY + 8, cW, cH, r); // 陰影框
+
+  stroke(249, 115, 22); // 橘框
+  strokeWeight(3); // 粗細
+  fill(255, 255, 255, 250); // 白底
+  rect(cX, cY, cW, cH, r); // 慶祝框
+
+  noStroke(); // 無邊框
+  fill(22, 163, 74); // 綠底
+  ellipse(cX + cW / 2, cY + 46, 46, 46); // 徽章圓
+  stroke(255, 255, 255); // 白勾
+  strokeWeight(4); // 粗細
+  noFill(); // 不填滿
+  beginShape(); // 打勾
+  vertex(cX + cW / 2 - 11, cY + 46); // 左
+  vertex(cX + cW / 2 - 3, cY + 54); // 下
+  vertex(cX + cW / 2 + 12, cY + 38); // 右上
+  endShape(); // 結束
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42); // 深色字
+  textFont('Microsoft JhengHei'); // 字型
+  textAlign(CENTER, CENTER); // 置中
+  textSize(20); // 大小
+  textStyle(BOLD); // 粗體
+  text('恭喜完成全部 5 個集章挑戰！', cX + cW / 2, cY + 94); // 主標題
+
+  fill(71, 85, 105); // 副標題色
+  textSize(13.5); // 大小
+  textStyle(NORMAL); // 一般
+  text('所有集章點都已蓋上實心橘色印章，\n你真是太厲害了！', cX + cW / 2, cY + 128); // 說明
+} // 結束全部完成慶祝方框函式
+
+// 使用 p5.js 繪製開局「玩家角色設定」的圓弧方框
+function drawInitialSetupBox() { // 開始定義開局設定圓弧方框繪製函式
+  noStroke(); // 無邊框
+  fill(15, 23, 42, 120); // 深藍灰半透明遮罩
+  rect(0, 0, width, height); // 覆蓋整個視窗
+
+  const boxW = 360; // 圓弧方框寬度
+  const boxH = 385; // 圓弧方框高度
+  const boxX = (width - boxW) / 2; // 水平置中 X
+  const boxY = (height - boxH) / 2; // 垂直置中 Y
+  const cornerRadius = 24; // 圓弧半徑
+
+  fill(0, 0, 0, 50); // 陰影
+  rect(boxX + 4, boxY + 8, boxW, boxH, cornerRadius); // 陰影框
+
+  stroke(226, 232, 240); // 邊框
+  strokeWeight(2); // 粗細
+  fill(255, 255, 255, 248); // 底色
+  rect(boxX, boxY, boxW, boxH, cornerRadius); // 主方框
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42); // 深色字
+  textFont('Microsoft JhengHei'); // 字型
+  textAlign(CENTER, TOP); // 置中
+  textSize(21); // 大小
+  textStyle(BOLD); // 粗體
+  text('玩家角色設定', boxX + boxW / 2, boxY + 22); // 主標題
+
+  stroke(226, 232, 240); // 分隔線
+  strokeWeight(1.5); // 粗細
+  line(boxX + 28, boxY + 56, boxX + boxW - 28, boxY + 56); // 分隔線
+
+  noStroke(); // 無邊框
+  fill(51, 65, 85); // 標籤色
+  textAlign(LEFT, CENTER); // 靠左
+  textSize(14); // 大小
+  textStyle(BOLD); // 粗體
+  text('玩家暱稱：', boxX + 36, boxY + 90); // 暱稱標籤
+  text('上衣顏色：', boxX + 36, boxY + 140); // 上衣標籤
+  text('頭髮顏色：', boxX + 195, boxY + 140); // 髮色標籤
+
+  fill(241, 245, 249); // 配件區底框
+  rect(boxX + 26, boxY + 174, boxW - 52, 42, 12); // 配件區圓弧框
+
+  fill(224, 242, 254); // 說明區底框
+  rect(boxX + 26, boxY + 230, boxW - 52, 66, 12); // 說明區圓弧框
+  fill(3, 105, 161); // 說明文字色
+  textSize(12); // 大小
+  textStyle(NORMAL); // 一般
+  textAlign(LEFT, TOP); // 靠左
+  text(`• 連線狀態：${mpStatusText}（在線 ${onlinePlayerCount} 人）\n• 走進地圖上的 5 個空心橘色圓圈答題集章\n• 按住左鍵拖曳旋轉視角，滾輪縮放場景`, boxX + 38, boxY + 240); // 操作與連線說明
+} // 結束開局設定圓弧方框繪製函式
+
+// 使用 p5.js 在場景「右上角」繪製玩家角色設定與實際即時資訊的圓弧方框
+function drawTopRightPlayerInfoBox() { // 開始定義右上角玩家資訊圓弧方框函式
+  if (!playerObj || !playerObj.config) return; // 確認玩家物件與設定已存在
+
+  const cfg = playerObj.config; // 玩家設定
+  const hudW = 285; // 寬度
+  const hudH = 265; // 高度
+  const hudX = width - hudW - 20; // 右上角 X
+  const hudY = 20; // 右上角 Y
+  const r = 18; // 圓弧半徑
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42, 45); // 陰影
+  rect(hudX + 3, hudY + 5, hudW, hudH, r); // 陰影框
+
+  stroke(125, 211, 252, 200); // 邊框
+  strokeWeight(2); // 粗細
+  fill(255, 255, 255, 232); // 底色
+  rect(hudX, hudY, hudW, hudH, r); // 資訊框
+
+  noStroke(); // 無邊框
+  fill(15, 23, 42); // 標題色
+  textFont('Microsoft JhengHei'); // 字型
+  textAlign(LEFT, CENTER); // 靠左
+  textSize(15); // 大小
+  textStyle(BOLD); // 粗體
+  text('玩家角色設定與即時資訊', hudX + 16, hudY + 25); // 標題
+
+  stroke(226, 232, 240); // 分隔線
+  strokeWeight(1.5); // 粗細
+  line(hudX + 14, hudY + 46, hudX + hudW - 14, hudY + 46); // 分隔線
+
+  noStroke(); // 無邊框
+  textSize(13); // 內文大小
+  textStyle(BOLD); // 粗體
+  fill(51, 65, 85); // 標籤色
+
+  text('角色暱稱：', hudX + 16, hudY + 66); // 暱稱標籤
+  fill(2, 132, 199); // 暱稱色
+  text(cfg.nickname, hudX + 86, hudY + 66); // 暱稱
+
+  fill(51, 65, 85); // 上衣標籤色
+  text('上衣顏色：', hudX + 16, hudY + 92); // 上衣標籤
+  fill(cfg.shirtColor); // 上衣顏色
+  stroke(148, 163, 184); // 色票框
+  strokeWeight(1); // 粗細
+  ellipse(hudX + 95, hudY + 92, 14, 14); // 色票
+  noStroke(); // 無邊框
+  fill(71, 85, 105); // 色碼色
+  textStyle(NORMAL); // 一般
+  text(cfg.shirtColor.toUpperCase(), hudX + 108, hudY + 92); // 色碼
+
+  textStyle(BOLD); // 粗體
+  fill(51, 65, 85); // 髮色標籤色
+  text('頭髮顏色：', hudX + 16, hudY + 116); // 髮色標籤
+  fill(cfg.hairColor); // 髮色
+  stroke(148, 163, 184); // 色票框
+  strokeWeight(1); // 粗細
+  ellipse(hudX + 95, hudY + 116, 14, 14); // 色票
+  noStroke(); // 無邊框
+  fill(71, 85, 105); // 色碼色
+  textStyle(NORMAL); // 一般
+  text(cfg.hairColor.toUpperCase(), hudX + 108, hudY + 116); // 色碼
+
+  textStyle(BOLD); // 粗體
+  fill(51, 65, 85); // 配件標籤色
+  text('穿戴配件：', hudX + 16, hudY + 140); // 配件標籤
+  const gearList = []; // 配件陣列
+  if (cfg.hasHat) gearList.push('遮陽帽'); // 帽子
+  if (cfg.hasBackpack) gearList.push('小背包'); // 背包
+  if (cfg.hasPet) gearList.push('小寵物'); // 寵物
+  const gearText = gearList.length > 0 ? gearList.join('、') : '無配件'; // 配件文字
+  textStyle(NORMAL); // 一般
+  fill(15, 118, 110); // 青綠
+  text(gearText, hudX + 86, hudY + 140); // 顯示配件
+
+  stroke(226, 232, 240); // 分隔線
+  strokeWeight(1.5); // 粗細
+  line(hudX + 14, hudY + 158, hudX + hudW - 14, hudY + 158); // 分隔線
+
+  noStroke(); // 無邊框
+  textStyle(BOLD); // 粗體
+  fill(51, 65, 85); // 區域標籤色
+  text('目前位置：', hudX + 16, hudY + 178); // 區域標籤
+  textStyle(NORMAL); // 一般
+  fill(30, 41, 59); // 深色字
+  text(getPlayerCurrentAreaName(), hudX + 86, hudY + 178); // 所在區域
+
+  textStyle(BOLD); // 粗體
+  fill(51, 65, 85); // 座標標籤色
+  text('即時座標：', hudX + 16, hudY + 202); // 座標標籤
+  textStyle(NORMAL); // 一般
+  fill(30, 41, 59); // 深色字
+  const coordStr = `X: ${playerObj.pos.x.toFixed(1)} , Z: ${playerObj.pos.z.toFixed(1)}`; // 座標字串
+  text(coordStr, hudX + 86, hudY + 202); // 即時座標
+
+  textStyle(BOLD); // 粗體
+  fill(51, 65, 85); // 狀態標籤色
+  text('多人連線：', hudX + 16, hudY + 226); // 連線標籤
+  textStyle(NORMAL); // 一般
+  fill(mpConnected ? color(22, 163, 74) : color(2, 132, 199)); // 連線狀態色
+  const statusDetail = latestMpMessage ? `在線${onlinePlayerCount}人｜${latestMpMessage}` : `${mpStatusText}（${onlinePlayerCount}人）`; // 連線摘要
+  text(statusDetail.slice(0, 22), hudX + 86, hudY + 226); // 顯示連線狀態
+
+  fill(100, 116, 139); // 輔助字色
+  textSize(11.5); // 大小
+  const fovVal = threeCamera ? threeCamera.fov.toFixed(0) : 45; // FOV
+  text(`攝影機視角: ${fovVal}°  ｜  縮放倍率: ${viewSize.toFixed(2)}x`, hudX + 16, hudY + 248); // 攝影機參數
+} // 結束右上角玩家資訊圓弧方框函式
+
+// p5.js 滑鼠移動事件：游標上下移動時，讓攝影機視角（FOV）由 50 度平滑變化到 20 度
+function mouseMoved() { // 開始定義滑鼠移動事件函式
+  if (!gameStarted || activeStamp !== null) return; // 設定或答題視窗開啟時暫不改變視角
+  if (threeCamera) { // 確認攝影機已初始化
+    const newFov = constrain(map(mouseY, 0, windowHeight, 50, 20), 20, 50); // 映射 FOV
+    threeCamera.fov = newFov; // 更新 FOV
+    threeCamera.updateProjectionMatrix(); // 更新投影矩陣
+  } // 結束檢查
+} // 結束滑鼠移動事件函式
+
+// p5.js 滑鼠按下事件：紀錄按下瞬間的滑鼠位置
+function mousePressed() { // 開始定義滑鼠按下事件函式
+  if (!gameStarted || activeStamp !== null) return; // 未開始或答題中不處理
+  if (mouseButton === LEFT) { // 左鍵
+    prevMouseX = mouseX; // 紀錄 X
+    prevMouseY = mouseY; // 紀錄 Y
+    pressMouseX = mouseX; // 紀錄按下 X
+    pressMouseY = mouseY; // 紀錄按下 Y
+    isDraggingCamera = false; // 重置拖曳旗標
+  } // 結束左鍵判斷
+} // 結束滑鼠按下事件函式
+
+// p5.js 滑鼠拖曳事件：按住左鍵移動超過 5 像素時旋轉攝影機角度
+function mouseDragged() { // 開始定義滑鼠拖曳事件函式
+  if (!gameStarted || activeStamp !== null) return; // 未開始或答題中不處理
+  if (mouseButton === LEFT) { // 左鍵拖曳
+    const moveDist = dist(pressMouseX, pressMouseY, mouseX, mouseY); // 計算位移
+    if (moveDist > 5) { // 超過 5px 視為旋轉視角
+      isDraggingCamera = true; // 標記拖曳
+    } // 結束門檻判斷
+
+    if (isDraggingCamera) { // 更新攝影機旋轉角
+      const deltaX = mouseX - prevMouseX; // X 差值
+      const deltaY = mouseY - prevMouseY; // Y 差值
+
+      cameraYaw -= deltaX * 0.008; // 水平角
+      cameraPitch = constrain(cameraPitch + deltaY * 0.008, 0.15, Math.PI / 2 - 0.05); // 俯仰角
+
+      updateCameraPosition(); // 更新攝影機位置
+    } // 結束更新
+
+    prevMouseX = mouseX; // 更新前 X
+    prevMouseY = mouseY; // 更新前 Y
+  } // 結束左鍵判斷
+} // 結束滑鼠拖曳事件函式
+
+// p5.js 滑鼠放開事件：若未拖曳旋轉且未點到方框或聊天列，則移動玩家至點擊位置
+function mouseReleased() { // 開始定義滑鼠放開事件函式
+  if (!gameStarted || activeStamp !== null) return; // 未開始或答題中不處理
+  if (mouseButton === LEFT && !isDraggingCamera) { // 純左鍵點擊
+    const isClickOnTopLeft = (mouseX >= 20 && mouseX <= 305 && mouseY >= 20 && mouseY <= 148); // 左上角範圍
+    const isClickOnTopRight = (mouseX >= width - 305 && mouseX <= width - 20 && mouseY >= 20 && mouseY <= 285); // 右上角範圍
+    const isClickOnBottomChat = (mouseX >= 20 && mouseX <= 304 && mouseY >= height - 84 && mouseY <= height - 20); // 左下角聊天區範圍
+
+    if (!isClickOnTopLeft && !isClickOnTopRight && !isClickOnBottomChat) { // 點擊在 3D 場景中
+      handleSceneClick(mouseX, mouseY); // 射線檢測並移動玩家
+    } // 結束範圍判斷
+  } // 結束純點擊判斷
+  isDraggingCamera = false; // 重置拖曳狀態
+} // 結束滑鼠放開事件函式
+
+// p5.js 滑鼠滾輪事件：滾動滾輪改變 viewSize 進行場景縮放
+function mouseWheel(event) { // 開始定義滑鼠滾輪事件函式
+  if (!gameStarted || activeStamp !== null) return; // 未開始或答題中不縮放
+  viewSize = constrain(viewSize - event.delta * 0.001, 0.4, 3.0); // 計算縮放倍率
+  updateCameraPosition(); // 更新攝影機距離
+  return false; // 阻止預設捲動
+} // 結束滑鼠滾輪事件函式
+
+// p5.js 視窗大小改變事件：當瀏覽器視窗縮放時同步調整 3D 畫面、2D UI 畫布與方框排版
+function windowResized() { // 開始定義視窗縮放事件函式
+  resizeCanvas(windowWidth, windowHeight); // 調整 p5 畫布
+  layoutAllWidgets(); // 重新排版 UI 控制項
+
+  if (threeCamera && renderer) { // 同步 Three.js 攝影機與渲染器
+    threeCamera.aspect = window.innerWidth / window.innerHeight; // 更新長寬比
+    threeCamera.updateProjectionMatrix(); // 更新投影矩陣
+    renderer.setSize(window.innerWidth, window.innerHeight); // 更新畫布大小
+  } // 結束同步
+} // 結束視窗縮放事件函式
+```[cite: 4]
+
+### 畫面上的可操作項目說明
+* **開局設定視窗（中央）：** 輸入暱稱、挑上衣/髮色、勾選配件，點選**「開始玩」**進入場景並同步角色外觀。
+* **3D 場景互動（進入遊戲後）：** 避開左上角進度框、右上角資訊框與左下角聊天區後，在平台或橋面上**左鍵點擊**移動角色並廣播座標；**左鍵拖曳**旋轉視角；**滾輪**縮放；**滑鼠上下移動**調整視角（FOV）。
+* **集章答題：** 走到地圖上的**空心橘色圓圈**範圍內會自動跳出數學四選一考題，答對後圓圈變實心橘色並同步進度。
+* **多人聊天列（左下角）：** 在輸入框打字後按 `Enter` 或點**「送出」**，會透過 `MP.chat` 發送訊息並顯示在上方提示條。
